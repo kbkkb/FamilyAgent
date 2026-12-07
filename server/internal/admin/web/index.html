@@ -1205,7 +1205,7 @@ function startProgressPoll(){
   stopProgressPoll();
   updPollTimer = setInterval(async ()=>{
     try{
-      const d = await api('/admin/api/update/status');
+      const d = await api('/admin/api/update/status?progress_only=1');
       renderUpdateProgress(d.progress);
     }catch{}
   }, 800);

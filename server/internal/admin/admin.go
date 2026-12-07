@@ -861,6 +861,14 @@ func (s *Server) handleSummarizeProfile(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if r.URL.Query().Get("progress_only") == "1" {
+		prog := updater.DownloadProgress{State: "idle"}
+		if s.upd != nil {
+			prog = s.upd.Progress()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"progress": prog})
+		return
+	}
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	resp := map[string]any{
 		"current_server_version": version.Version,

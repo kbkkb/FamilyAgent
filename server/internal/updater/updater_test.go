@@ -175,3 +175,48 @@ func TestGitHubIncrementalUpdaterRangeResumeSHA256AndRollback(t *testing.T) {
 		t.Fatalf("expected APK to download from GitHub exactly once, got %d", apkDownloads.Load())
 	}
 }
+
+func TestRateLimitWebRedirectFallback(t *testing.T) {
+	srvBytes := []byte("FALLBACK-BINARY-DATA")
+	srvName := expectedServerAssetName(runtime.GOOS, runtime.GOARCH)
+	srvSHA := shaHex(srvBytes)
+
+	var webURL string
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "API rate limit exceeded", http.StatusForbidden)
+	}))
+	defer mockAPI.Close()
+
+	mockWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/kbkkb/FamilyAgent/releases/latest":
+			w.Header().Set("Location", webURL+"/kbkkb/FamilyAgent/releases/tag/v8.8.8")
+			w.WriteHeader(http.StatusFound)
+		case "/kbkkb/FamilyAgent/releases/download/v8.8.8/checksums.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", srvSHA, srvName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockWeb.Close()
+	webURL = mockWeb.URL
+
+	tmpDir := t.TempDir()
+	store, err := db.Open(tmpDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	mgr := NewManager(store, tmpDir)
+	mgr.apiBaseURL = mockAPI.URL
+	mgr.webBaseURL = mockWeb.URL
+
+	info, err := mgr.CheckLatest(context.Background(), true)
+	if err != nil {
+		t.Fatalf("expected web redirect fallback to succeed on 403 rate limit, got: %v", err)
+	}
+	if info.LatestTag != "v8.8.8" || !info.ServerHasUpdate || info.ServerAsset == nil || info.ServerAsset.SHA256 != srvSHA {
+		t.Fatalf("unexpected fallback release info: %+v", info)
+	}
+}

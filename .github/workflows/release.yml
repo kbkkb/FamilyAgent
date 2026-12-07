@@ -46,7 +46,7 @@ jobs:
 
       - name: Run Go server tests
         working-directory: server
-        run: go test -count=1 ./internal/db ./internal/gemini ./internal/admin ./internal/api
+        run: go test -count=1 ./internal/updater ./internal/db ./internal/gemini ./internal/admin ./internal/api
 
       - name: Cross-compile FamilyAgent Server binaries
         working-directory: server
@@ -81,6 +81,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
           ./gradlew assembleRelease \
             -PappVersionName=${{ steps.ver.outputs.clean }} \

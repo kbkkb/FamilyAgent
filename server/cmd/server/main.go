@@ -179,7 +179,9 @@ func runServe(args []string) {
 			log.Printf("Running under systemd; exiting to let systemd start the updated binary.")
 			os.Exit(42)
 		}
-		if exePath, err := os.Executable(); err == nil {
+		exePath := updMgr.ExecutablePath()
+		if exePath != "" {
+			time.Sleep(300 * time.Millisecond) // Allow OS to fully release listening ports before relaunch
 			log.Printf("Spawning updated binary: %s", exePath)
 			cmd := exec.Command(exePath, os.Args[1:]...)
 			cmd.Stdout = os.Stdout

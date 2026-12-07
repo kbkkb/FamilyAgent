@@ -69,13 +69,16 @@ type DownloadProgress struct {
 }
 
 type Manager struct {
-	store      *db.Store
-	dataDir    string
-	apiBaseURL string
-	exePathFn  func() (string, error)
-	restartFn  func()
+	store          *db.Store
+	dataDir        string
+	apiBaseURL     string
+	webBaseURL     string
+	initialExePath string
+	exePathFn      func() (string, error)
+	restartFn      func()
 
 	mu         sync.Mutex
+	dlMu       sync.Mutex
 	cached     *ReleaseInfo
 	cachedAt   time.Time
 	cachedRepo string
@@ -86,13 +89,30 @@ type Manager struct {
 }
 
 func NewManager(store *db.Store, dataDir string) *Manager {
-	return &Manager{
-		store:      store,
-		dataDir:    dataDir,
-		apiBaseURL: "https://api.github.com",
-		exePathFn:  resolveSelfExecutable,
-		progress:   DownloadProgress{State: "idle"},
+	initExe, _ := resolveSelfExecutable()
+	m := &Manager{
+		store:          store,
+		dataDir:        dataDir,
+		apiBaseURL:     "https://api.github.com",
+		webBaseURL:     "https://github.com",
+		initialExePath: initExe,
+		progress:       DownloadProgress{State: "idle"},
 	}
+	m.exePathFn = func() (string, error) {
+		if m.initialExePath != "" {
+			return m.initialExePath, nil
+		}
+		return resolveSelfExecutable()
+	}
+	return m
+}
+
+// ExecutablePath returns the original executable path captured at startup (unaffected by in-place rename to .bak).
+func (m *Manager) ExecutablePath() string {
+	if p, err := m.exePathFn(); err == nil {
+		return p
+	}
+	return ""
 }
 
 func (m *Manager) SetRestartHandler(fn func()) {
@@ -231,6 +251,10 @@ func (m *Manager) CheckLatest(ctx context.Context, force bool) (*ReleaseInfo, er
 	cli := m.httpClient(ctx, 20*time.Second)
 	resp, err := cli.Do(req)
 	if err != nil {
+		// Fallback to rate-limit-free github.com/{repo}/releases/latest redirect (works with mirror_prefix too!)
+		if fb, fbErr := m.checkLatestViaWebRedirect(ctx, repo, mirror, autoCheck); fbErr == nil {
+			return fb, nil
+		}
 		return nil, fmt.Errorf("连接 GitHub Releases 失败（如在境内可配置代理或加速镜像前缀）: %w", err)
 	}
 	defer resp.Body.Close()
@@ -249,6 +273,13 @@ func (m *Manager) CheckLatest(ctx context.Context, force bool) (*ReleaseInfo, er
 			return &cp, nil
 		}
 		m.mu.Unlock()
+	}
+
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		// GitHub unauthenticated API rate limit (60/hr) or transient error: fall back cleanly to web redirect!
+		if fb, fbErr := m.checkLatestViaWebRedirect(ctx, repo, mirror, autoCheck); fbErr == nil {
+			return fb, nil
+		}
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
@@ -330,6 +361,74 @@ func (m *Manager) CheckLatest(ctx context.Context, force bool) (*ReleaseInfo, er
 	return &cp, nil
 }
 
+func (m *Manager) checkLatestViaWebRedirect(ctx context.Context, repo, mirror string, autoCheck bool) (*ReleaseInfo, error) {
+	baseWeb := strings.TrimRight(m.webBaseURL, "/")
+	latestURL := m.applyMirror(fmt.Sprintf("%s/%s/releases/latest", baseWeb, repo), mirror)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "FamilyAgent/"+version.Version)
+
+	cli := m.httpClient(ctx, 15*time.Second)
+	cli.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	idx := strings.LastIndex(loc, "/tag/")
+	if idx < 0 {
+		return nil, fmt.Errorf("no release tag redirect found (status=%d)", resp.StatusCode)
+	}
+	tag := strings.TrimSpace(loc[idx+len("/tag/"):])
+	if qIdx := strings.IndexAny(tag, "?#"); qIdx >= 0 {
+		tag = tag[:qIdx]
+	}
+	if tag == "" {
+		return nil, errors.New("empty release tag in redirect")
+	}
+
+	dlBase := fmt.Sprintf("%s/%s/releases/download/%s", baseWeb, repo, url.PathEscape(tag))
+	srvName := expectedServerAssetName(runtime.GOOS, runtime.GOARCH)
+	appName := "familyagent-android-release.apk"
+	info := &ReleaseInfo{
+		CurrentServerVersion: version.Version,
+		CurrentCommit:        version.Commit,
+		CurrentBuildTime:     version.BuildTime,
+		OS:                   runtime.GOOS,
+		Arch:                 runtime.GOARCH,
+		Repo:                 repo,
+		MirrorPrefix:         mirror,
+		AutoCheckEnabled:     autoCheck,
+		LatestTag:            tag,
+		ReleaseURL:           fmt.Sprintf("%s/%s/releases/tag/%s", baseWeb, repo, url.PathEscape(tag)),
+		ReleaseNotes:         "（已通过免限流镜像通道检测到新版本）",
+		ServerHasUpdate:      version.CompareSemver(tag, version.Version) > 0,
+		ServerAsset:          &AssetInfo{Name: srvName, DownloadURL: dlBase + "/" + srvName},
+		AppAsset:             &AssetInfo{Name: appName, DownloadURL: dlBase + "/" + appName},
+		Checksums:            map[string]string{},
+		HasRollbackBackup:    m.HasRollbackBackup(),
+		CheckedAt:            time.Now().UTC(),
+	}
+	if sums, err := m.fetchChecksums(ctx, m.applyMirror(dlBase+"/checksums.txt", mirror)); err == nil {
+		info.Checksums = sums
+		info.ServerAsset.SHA256 = sums[srvName]
+		info.AppAsset.SHA256 = sums[appName]
+	}
+
+	m.mu.Lock()
+	m.cached = info
+	m.cachedAt = info.CheckedAt
+	m.cachedRepo = repo
+	cp := *info
+	m.mu.Unlock()
+	return &cp, nil
+}
+
 func (m *Manager) fetchChecksums(ctx context.Context, rawURL string) (map[string]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -388,6 +487,10 @@ func (m *Manager) downloadAssetIncremental(ctx context.Context, tag string, asse
 	if asset == nil || asset.DownloadURL == "" {
 		return "", errors.New("目标发版资产不存在")
 	}
+	// Serialize downloads so concurrent phone OTA requests never race on the same .part file.
+	m.dlMu.Lock()
+	defer m.dlMu.Unlock()
+
 	dir := filepath.Join(m.dataDir, "updates", sanitizeTag(tag))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
