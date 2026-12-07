@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kbkkb/FamilyAgent/server/internal/db"
+	"github.com/kbkkb/FamilyAgent/server/internal/version"
 )
 
 func shaHex(b []byte) string {
@@ -219,4 +220,113 @@ func TestRateLimitWebRedirectFallback(t *testing.T) {
 	if info.LatestTag != "v8.8.8" || !info.ServerHasUpdate || info.ServerAsset == nil || info.ServerAsset.SHA256 != srvSHA {
 		t.Fatalf("unexpected fallback release info: %+v", info)
 	}
+}
+
+// Opt-in live end-to-end test against the real public GitHub Release of kbkkb/FamilyAgent.
+// Run with: $env:RUN_LIVE_GITHUB_TEST="1"; go test -count=1 -v -run TestLivePublicGitHubReleaseEndToEnd ./internal/updater
+func TestLivePublicGitHubReleaseEndToEnd(t *testing.T) {
+	if os.Getenv("RUN_LIVE_GITHUB_TEST") != "1" {
+		t.Skip("set RUN_LIVE_GITHUB_TEST=1 to run live GitHub Release verification")
+	}
+
+	origVer := version.Version
+	version.Version = "v0.1.0"
+	defer func() { version.Version = origVer }()
+
+	tmpDir := t.TempDir()
+	store, err := db.Open(tmpDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+	if p := os.Getenv("HTTPS_PROXY"); p != "" {
+		_ = store.SetSetting(context.Background(), "http_proxy_url", p)
+	}
+
+	fakeExe := filepath.Join(tmpDir, "familyagent-server-live-test.exe")
+	if err := os.WriteFile(fakeExe, []byte("SIMULATED-OLD-V0.1.0"), 0o755); err != nil {
+		t.Fatalf("seed fake exe: %v", err)
+	}
+
+	mgr := NewManager(store, tmpDir)
+	mgr.initialExePath = fakeExe
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	// 1. Live GitHub API CheckLatest
+	info, err := mgr.CheckLatest(ctx, true)
+	if err != nil {
+		t.Fatalf("live CheckLatest failed: %v", err)
+	}
+	t.Logf("Live API OK: latest=%s hasUpdate=%v srvAsset=%v appAsset=%v", info.LatestTag, info.ServerHasUpdate, info.ServerAsset != nil, info.AppAsset != nil)
+	if !info.ServerHasUpdate || info.ServerAsset == nil || info.ServerAsset.SHA256 == "" || info.AppAsset == nil || info.AppAsset.SHA256 == "" {
+		t.Fatalf("incomplete live release metadata: %+v", info)
+	}
+
+	// 2. Live ETag 304 incremental metadata hit
+	mgr.mu.Lock()
+	mgr.cachedAt = time.Now().Add(-30 * time.Minute)
+	mgr.mu.Unlock()
+	info304, err := mgr.CheckLatest(ctx, false)
+	if err != nil || !info304.ETagHit {
+		t.Fatalf("expected live ETag 304 hit, got etagHit=%v err=%v", info304 != nil && info304.ETagHit, err)
+	}
+	t.Logf("Live ETag 304 OK!")
+
+	// 3. Live rate-limit-free web redirect fallback
+	fbInfo, err := mgr.checkLatestViaWebRedirect(ctx, info.Repo, "", true)
+	if err != nil || fbInfo.LatestTag != info.LatestTag || fbInfo.ServerAsset.SHA256 != info.ServerAsset.SHA256 {
+		t.Fatalf("live web redirect fallback mismatch: fb=%+v err=%v", fbInfo, err)
+	}
+	t.Logf("Live Web Redirect Fallback OK: tag=%s sha=%s", fbInfo.LatestTag, fbInfo.ServerAsset.SHA256[:12])
+
+	// 4. Live Android APK download + SHA-256 verification + true Range resume verification!
+	apkPath, _, err := mgr.EnsureAppAPK(ctx)
+	if err != nil {
+		t.Fatalf("live EnsureAppAPK failed: %v", err)
+	}
+	fullAPK, err := os.ReadFile(apkPath)
+	if err != nil || len(fullAPK) < 100000 || fullAPK[0] != 'P' || fullAPK[1] != 'K' {
+		t.Fatalf("downloaded live APK invalid: len=%d err=%v", len(fullAPK), err)
+	}
+	t.Logf("Live APK Download & SHA-256 OK: %.2f MB", float64(len(fullAPK))/1048576.0)
+
+	// Simulate interrupted APK download at 50% and verify real GitHub CDN HTTP 206 incremental resume!
+	_ = os.Remove(apkPath)
+	partAPK := apkPath + ".part"
+	halfLen := len(fullAPK) / 2
+	if err := os.WriteFile(partAPK, fullAPK[:halfLen], 0o600); err != nil {
+		t.Fatalf("seed partial apk: %v", err)
+	}
+	resumedPath, _, err := mgr.EnsureAppAPK(ctx)
+	if err != nil {
+		t.Fatalf("live APK Range resume failed: %v", err)
+	}
+	prog := mgr.Progress()
+	if prog.ResumedFromBytes != int64(halfLen) {
+		t.Fatalf("expected live Range resume from %d bytes, got %+v", halfLen, prog)
+	}
+	t.Logf("Live GitHub CDN HTTP 206 Range Resume OK: resumed from %d bytes -> %s", prog.ResumedFromBytes, filepath.Base(resumedPath))
+
+	// 5. Live Server Binary download + SHA-256 verification + Atomic Swap + Rollback!
+	if _, err := mgr.ApplyServerUpdate(ctx); err != nil {
+		t.Fatalf("live ApplyServerUpdate failed: %v", err)
+	}
+	newBin, err := os.ReadFile(fakeExe)
+	if err != nil || len(newBin) < 1_000_000 {
+		t.Fatalf("replaced live server binary invalid: len=%d err=%v", len(newBin), err)
+	}
+	if runtime.GOOS == "windows" && (newBin[0] != 'M' || newBin[1] != 'Z') {
+		t.Fatalf("downloaded Windows executable missing MZ header")
+	}
+	t.Logf("Live Server Self-Update & Atomic Swap OK: %.2f MB", float64(len(newBin))/1048576.0)
+
+	if err := mgr.RollbackServerUpdate(); err != nil {
+		t.Fatalf("live RollbackServerUpdate failed: %v", err)
+	}
+	rolled, _ := os.ReadFile(fakeExe)
+	if string(rolled) != "SIMULATED-OLD-V0.1.0" {
+		t.Fatalf("rollback mismatch: %q", string(rolled))
+	}
+	t.Logf("Live Rollback OK!")
 }

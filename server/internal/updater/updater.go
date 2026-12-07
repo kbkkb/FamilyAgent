@@ -631,7 +631,7 @@ func (m *Manager) downloadAssetIncremental(ctx context.Context, tag string, asse
 	// Verify SHA-256 checksum when provided by release checksums.txt
 	if asset.SHA256 != "" {
 		m.setProgress(DownloadProgress{
-			State: "verifying", Asset: asset.Name, DownloadedBytes: downloaded, TotalBytes: totalBytes, Percent: 99, Message: "正在校验 SHA-256 完整性…",
+			State: "verifying", Asset: asset.Name, DownloadedBytes: downloaded, TotalBytes: totalBytes, ResumedFromBytes: existingBytes, Percent: 99, Message: "正在校验 SHA-256 完整性…",
 		})
 		actual, err := fileSHA256(partPath)
 		if err != nil {
@@ -648,8 +648,12 @@ func (m *Manager) downloadAssetIncremental(ctx context.Context, tag string, asse
 	if err := os.Rename(partPath, finalPath); err != nil {
 		return "", err
 	}
+	doneMsg := "下载并校验完成"
+	if existingBytes > 0 {
+		doneMsg = fmt.Sprintf("断点续传（自 %.2f MB）并校验完成", float64(existingBytes)/1048576.0)
+	}
 	m.setProgress(DownloadProgress{
-		State: "done", Asset: asset.Name, DownloadedBytes: downloaded, TotalBytes: totalBytes, Percent: 100, Message: "下载并校验完成",
+		State: "done", Asset: asset.Name, DownloadedBytes: downloaded, TotalBytes: totalBytes, ResumedFromBytes: existingBytes, Percent: 100, Message: doneMsg,
 	})
 	return finalPath, nil
 }
