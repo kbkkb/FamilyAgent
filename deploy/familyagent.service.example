@@ -1,0 +1,29 @@
+# Standard Linux systemd service unit for FamilyAgent
+# Install:
+#   sudo cp familyagent.service.example /etc/systemd/system/familyagent.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now familyagent
+
+[Unit]
+Description=FamilyAgent Private Family AI Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/familyagent
+ExecStart=/opt/familyagent/familyagent-server -env /opt/familyagent/config/.env
+Restart=always
+RestartSec=3
+
+# Strict memory & CPU guardrails (safe for low-RAM VPS co-hosted with other bots/services)
+MemoryHigh=128M
+MemoryMax=180M
+CPUQuota=50%
+
+# Basic filesystem hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

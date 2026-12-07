@@ -1,0 +1,29 @@
+# Standard single-server Caddy reverse proxy for FamilyAgent
+# Replace `fa.example.com` with your own domain.
+# Note: Admin Web (127.0.0.1:8081) is intentionally NOT exposed here.
+# Access Admin Web privately via: ssh -L 18081:127.0.0.1:8081 user@your-server
+
+fa.example.com {
+    # Optional (strongly recommended for private family deployments):
+    # Enable mTLS client certificate authentication so scanners cannot even reach the login endpoint.
+    # Generate ca.crt + Android .p12 with:
+    #   ./familyagent-server certgen -action init-ca -out ./certs
+    #   ./familyagent-server certgen -action issue-client -ca-cert ./certs/ca.crt -ca-key ./certs/ca.key -out ./certs -cn member1 -p12-pass YOURPASS
+    #
+    # tls {
+    #     client_auth {
+    #         mode require_and_verify
+    #         trusted_ca_cert_file /opt/familyagent/certs/ca.crt
+    #     }
+    # }
+
+    request_body {
+        max_size 16MB
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        # Flush SSE streaming tokens immediately without buffering
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}

@@ -1,0 +1,1003 @@
+package db
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type Family struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type User struct {
+	ID           string    `json:"id"`
+	FamilyID     string    `json:"family_id"`
+	Username     string    `json:"username,omitempty"`
+	DisplayName  string    `json:"display_name"`
+	Role         string    `json:"role"`
+	PasswordHash string    `json:"-"`
+	TOTPSecret   string    `json:"-"`
+	TOTPEnabled  bool      `json:"totp_enabled"`
+	Disabled     bool      `json:"disabled"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type Device struct {
+	ID                string     `json:"id"`
+	UserID            string     `json:"user_id"`
+	UserDisplayName   string     `json:"user_display_name,omitempty"`
+	FamilyID          string     `json:"family_id"`
+	DeviceName        string     `json:"device_name"`
+	DeviceFingerprint string     `json:"device_fingerprint"`
+	RefreshTokenHash  string     `json:"-"`
+	LastIP            string     `json:"last_ip"`
+	LastSeenAt        time.Time  `json:"last_seen_at"`
+	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+type InviteCode struct {
+	Code            string     `json:"code"`
+	FamilyID        string     `json:"family_id"`
+	DisplayNameHint string     `json:"display_name_hint"`
+	Role            string     `json:"role"`
+	CreatedBy       string     `json:"created_by"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	UsedBy          string     `json:"used_by,omitempty"`
+	UsedAt          *time.Time `json:"used_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
+type Conversation struct {
+	ID            string     `json:"id"`
+	UserID        string     `json:"user_id"`
+	FamilyID      string     `json:"family_id"`
+	Title         string     `json:"title"`
+	Pinned        bool       `json:"pinned"`
+	UserDeletedAt *time.Time `json:"user_deleted_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type Message struct {
+	ID             string    `json:"id"`
+	ConversationID string    `json:"conversation_id"`
+	UserID         string    `json:"user_id"`
+	FamilyID       string    `json:"family_id"`
+	Role           string    `json:"role"`
+	Content        string    `json:"content"`
+	MediaMetaJSON  string    `json:"media_meta_json"`
+	ToolCallsJSON  string    `json:"tool_calls_json"`
+	Model          string    `json:"model"`
+	PromptTokens   int       `json:"prompt_tokens"`
+	OutputTokens   int       `json:"output_tokens"`
+	CostUSD        float64   `json:"cost_usd"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type SharedMemory struct {
+	ID        string    `json:"id"`
+	FamilyID  string    `json:"family_id"`
+	Category  string    `json:"category"`
+	Title     string    `json:"title"`
+	Region    string    `json:"region"`
+	Content   string    `json:"content"`
+	UpdatedBy string    `json:"updated_by"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type SharedTrip struct {
+	ID            string    `json:"id"`
+	FamilyID      string    `json:"family_id"`
+	Title         string    `json:"title"`
+	TripDate      string    `json:"trip_date"`
+	Origin        string    `json:"origin"`
+	Destination   string    `json:"destination"`
+	TrainOrFlight string    `json:"train_or_flight"`
+	PassengerNote string    `json:"passenger_note"`
+	Details       string    `json:"details"`
+	CreatedBy     string    `json:"created_by"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type UsageSummary struct {
+	PromptTokens int     `json:"prompt_tokens"`
+	OutputTokens int     `json:"output_tokens"`
+	Requests     int     `json:"requests"`
+	EstimatedUSD float64 `json:"estimated_usd"`
+}
+
+type MemberUsage struct {
+	UserID       string  `json:"user_id"`
+	DisplayName  string  `json:"display_name"`
+	Requests     int     `json:"requests"`
+	PromptTokens int     `json:"prompt_tokens"`
+	OutputTokens int     `json:"output_tokens"`
+	EstimatedUSD float64 `json:"estimated_usd"`
+}
+
+type DailyUsage struct {
+	Day          string  `json:"day"`
+	Requests     int     `json:"requests"`
+	PromptTokens int     `json:"prompt_tokens"`
+	OutputTokens int     `json:"output_tokens"`
+	EstimatedUSD float64 `json:"estimated_usd"`
+}
+
+type Provider struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	Protocol          string    `json:"protocol"` // "gemini" | "openai"
+	BaseURL           string    `json:"base_url"`
+	APIKey            string    `json:"-"`
+	APIKeys           []string  `json:"-"`
+	APIKeyMasked      string    `json:"api_key_masked,omitempty"`
+	APIKeysMasked     []string  `json:"api_keys_masked"`
+	KeyCount          int       `json:"key_count"`
+	HasAPIKey         bool      `json:"has_api_key"`
+	DefaultModel      string    `json:"default_model"`
+	Models            []string  `json:"models"`
+	Priority          int       `json:"priority"`
+	InputPricePerM    float64   `json:"input_price_per_m"`
+	OutputPricePerM   float64   `json:"output_price_per_m"`
+	SupportsAudio     bool      `json:"supports_audio"`
+	SupportsVideo     bool      `json:"supports_video"`
+	SupportsWebSearch bool      `json:"supports_web_search"`
+	IsActive          bool      `json:"is_active"`
+	Enabled           bool      `json:"enabled"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func MaskSecret(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return "****"
+	}
+	return s[:4] + "****" + s[len(s)-4:]
+}
+
+func NewID(prefix string) string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func NewInviteToken() string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	var sb strings.Builder
+	for i, v := range b {
+		if i == 4 {
+			sb.WriteByte('-')
+		}
+		sb.WriteByte(alphabet[int(v)%len(alphabet)])
+	}
+	return sb.String()
+}
+
+// EnsureBootstrap creates the default family & admin account if the database is empty.
+// Returns createdAdmin=true only on the very first initialization.
+func (s *Store) EnsureBootstrap(ctx context.Context, adminUsername, adminPasswordHash string) (*Family, *User, bool, error) {
+	var fam Family
+	err := s.SQL.QueryRowContext(ctx, `SELECT id, name, created_at FROM families ORDER BY created_at ASC LIMIT 1`).
+		Scan(&fam.ID, &fam.Name, &fam.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		fam = Family{ID: NewID("fam"), Name: "My Family", CreatedAt: time.Now().UTC()}
+		if _, err := s.SQL.ExecContext(ctx, `INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)`, fam.ID, fam.Name, fam.CreatedAt); err != nil {
+			return nil, nil, false, fmt.Errorf("create default family: %w", err)
+		}
+	} else if err != nil {
+		return nil, nil, false, err
+	}
+
+	var u User
+	var totpEnabled, disabled int
+	var uname sql.NullString
+	err = s.SQL.QueryRowContext(ctx, `SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, created_at FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1`).
+		Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		u = User{
+			ID:           NewID("usr"),
+			FamilyID:     fam.ID,
+			Username:     adminUsername,
+			DisplayName:  "Admin",
+			Role:         "admin",
+			PasswordHash: adminPasswordHash,
+			CreatedAt:    time.Now().UTC(),
+		}
+		if _, err := s.SQL.ExecContext(ctx,
+			`INSERT INTO users (id, family_id, username, display_name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			u.ID, u.FamilyID, u.Username, u.DisplayName, u.Role, u.PasswordHash, u.CreatedAt,
+		); err != nil {
+			return nil, nil, false, fmt.Errorf("create default admin: %w", err)
+		}
+		return &fam, &u, true, nil
+	} else if err != nil {
+		return nil, nil, false, err
+	} else {
+		u.Username = uname.String
+		u.TOTPEnabled = totpEnabled == 1
+		u.Disabled = disabled == 1
+	}
+	return &fam, &u, false, nil
+}
+
+// --- Settings ---
+
+func (s *Store) GetSetting(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := s.SQL.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+		key, value,
+	)
+	return err
+}
+
+func (s *Store) GetAllSettings(ctx context.Context) (map[string]string, error) {
+	rows, err := s.SQL.QueryContext(ctx, `SELECT key, value FROM app_settings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSettingString(ctx context.Context, key, fallback string) string {
+	if v, ok, err := s.GetSetting(ctx, key); err == nil && ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func (s *Store) GetSettingBool(ctx context.Context, key string, fallback bool) bool {
+	if v, ok, err := s.GetSetting(ctx, key); err == nil && ok {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			return b
+		}
+	}
+	return fallback
+}
+
+func (s *Store) GetSettingFloat(ctx context.Context, key string, fallback float64) float64 {
+	if v, ok, err := s.GetSetting(ctx, key); err == nil && ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f
+		}
+	}
+	return fallback
+}
+
+func (s *Store) GetSettingInt(ctx context.Context, key string, fallback int) int {
+	if v, ok, err := s.GetSetting(ctx, key); err == nil && ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+// --- Users, Invites, Devices ---
+
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
+	var u User
+	var totpEnabled, disabled int
+	var uname sql.NullString
+	err := s.SQL.QueryRowContext(ctx,
+		`SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, created_at FROM users WHERE username = ?`,
+		username,
+	).Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.Username = uname.String
+	u.TOTPEnabled = totpEnabled == 1
+	u.Disabled = disabled == 1
+	return &u, nil
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
+	var u User
+	var totpEnabled, disabled int
+	var uname sql.NullString
+	err := s.SQL.QueryRowContext(ctx,
+		`SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, created_at FROM users WHERE id = ?`,
+		id,
+	).Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.Username = uname.String
+	u.TOTPEnabled = totpEnabled == 1
+	u.Disabled = disabled == 1
+	return &u, nil
+}
+
+func (s *Store) ListUsersByFamily(ctx context.Context, familyID string) ([]User, error) {
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT id, family_id, username, display_name, role, totp_enabled, disabled, created_at FROM users WHERE family_id = ? ORDER BY created_at ASC`,
+		familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		var uname sql.NullString
+		var totp, dis int
+		if err := rows.Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &totp, &dis, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		u.Username = uname.String
+		u.TOTPEnabled = totp == 1
+		u.Disabled = dis == 1
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetUserDisabled(ctx context.Context, userID string, disabled bool) error {
+	val := 0
+	if disabled {
+		val = 1
+	}
+	_, err := s.SQL.ExecContext(ctx, `UPDATE users SET disabled = ? WHERE id = ?`, val, userID)
+	return err
+}
+
+func (s *Store) UpdateUserDisplayName(ctx context.Context, userID, displayName string) error {
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		return errors.New("display_name cannot be empty")
+	}
+	_, err := s.SQL.ExecContext(ctx, `UPDATE users SET display_name = ? WHERE id = ?`, name, userID)
+	return err
+}
+
+func (s *Store) UpdateAdminTOTP(ctx context.Context, userID, secret string, enabled bool) error {
+	val := 0
+	if enabled {
+		val = 1
+	}
+	_, err := s.SQL.ExecContext(ctx, `UPDATE users SET totp_secret = ?, totp_enabled = ? WHERE id = ?`, secret, val, userID)
+	return err
+}
+
+func (s *Store) CreateInviteCode(ctx context.Context, familyID, displayNameHint, role, createdBy string, ttl time.Duration) (*InviteCode, error) {
+	if role != "admin" {
+		role = "member"
+	}
+	inv := &InviteCode{
+		Code:            NewInviteToken(),
+		FamilyID:        familyID,
+		DisplayNameHint: strings.TrimSpace(displayNameHint),
+		Role:            role,
+		CreatedBy:       createdBy,
+		ExpiresAt:       time.Now().UTC().Add(ttl),
+		CreatedAt:       time.Now().UTC(),
+	}
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO invite_codes (code, family_id, display_name_hint, role, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		inv.Code, inv.FamilyID, inv.DisplayNameHint, inv.Role, inv.CreatedBy, inv.ExpiresAt, inv.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return inv, nil
+}
+
+func (s *Store) ListInviteCodes(ctx context.Context, familyID string) ([]InviteCode, error) {
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT code, family_id, display_name_hint, role, created_by, expires_at, used_by, used_at, created_at FROM invite_codes WHERE family_id = ? ORDER BY created_at DESC LIMIT 30`,
+		familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InviteCode
+	for rows.Next() {
+		var inv InviteCode
+		var usedBy sql.NullString
+		var usedAt sql.NullTime
+		if err := rows.Scan(&inv.Code, &inv.FamilyID, &inv.DisplayNameHint, &inv.Role, &inv.CreatedBy, &inv.ExpiresAt, &usedBy, &usedAt, &inv.CreatedAt); err != nil {
+			return nil, err
+		}
+		inv.UsedBy = usedBy.String
+		if usedAt.Valid {
+			t := usedAt.Time
+			inv.UsedAt = &t
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+// RedeemInvite atomically validates a one-time invite code, creates a new family user, and binds the device.
+func (s *Store) RedeemInvite(ctx context.Context, code, displayName, deviceName, deviceFingerprint, refreshHash, ip string) (*User, *Device, error) {
+	tx, err := s.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var inv InviteCode
+	var usedBy sql.NullString
+	cleanCode := strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\t", "", "\n", "").Replace(code))
+	err = tx.QueryRowContext(ctx,
+		`SELECT code, family_id, display_name_hint, role, expires_at, used_by FROM invite_codes WHERE REPLACE(UPPER(code), '-', '') = ?`,
+		cleanCode,
+	).Scan(&inv.Code, &inv.FamilyID, &inv.DisplayNameHint, &inv.Role, &inv.ExpiresAt, &usedBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, errors.New("invalid invite code")
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if usedBy.Valid && usedBy.String != "" {
+		return nil, nil, errors.New("invite code already used")
+	}
+	if time.Now().UTC().After(inv.ExpiresAt) {
+		return nil, nil, errors.New("invite code expired")
+	}
+
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		name = inv.DisplayNameHint
+	}
+	if name == "" {
+		name = "Family Member"
+	}
+
+	now := time.Now().UTC()
+	u := &User{
+		ID:          NewID("usr"),
+		FamilyID:    inv.FamilyID,
+		DisplayName: name,
+		Role:        inv.Role,
+		CreatedAt:   now,
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users (id, family_id, display_name, role, created_at) VALUES (?, ?, ?, ?, ?)`,
+		u.ID, u.FamilyID, u.DisplayName, u.Role, u.CreatedAt,
+	); err != nil {
+		return nil, nil, err
+	}
+
+	if strings.TrimSpace(deviceName) == "" {
+		deviceName = "Android Device"
+	}
+	dev := &Device{
+		ID:                NewID("dev"),
+		UserID:            u.ID,
+		FamilyID:          u.FamilyID,
+		DeviceName:        strings.TrimSpace(deviceName),
+		DeviceFingerprint: strings.TrimSpace(deviceFingerprint),
+		RefreshTokenHash:  refreshHash,
+		LastIP:            ip,
+		LastSeenAt:        now,
+		CreatedAt:         now,
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO devices (id, user_id, family_id, device_name, device_fingerprint, refresh_token_hash, last_ip, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dev.ID, dev.UserID, dev.FamilyID, dev.DeviceName, dev.DeviceFingerprint, dev.RefreshTokenHash, dev.LastIP, dev.LastSeenAt, dev.CreatedAt,
+	); err != nil {
+		return nil, nil, err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE invite_codes SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL`,
+		u.ID, now, inv.Code,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return nil, nil, errors.New("invite code already used")
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return u, dev, nil
+}
+
+func (s *Store) GetDeviceByID(ctx context.Context, deviceID string) (*Device, error) {
+	var d Device
+	var revoked sql.NullTime
+	err := s.SQL.QueryRowContext(ctx,
+		`SELECT id, user_id, family_id, device_name, device_fingerprint, refresh_token_hash, last_ip, last_seen_at, revoked_at, created_at FROM devices WHERE id = ?`,
+		deviceID,
+	).Scan(&d.ID, &d.UserID, &d.FamilyID, &d.DeviceName, &d.DeviceFingerprint, &d.RefreshTokenHash, &d.LastIP, &d.LastSeenAt, &revoked, &d.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if revoked.Valid {
+		t := revoked.Time
+		d.RevokedAt = &t
+	}
+	return &d, nil
+}
+
+func (s *Store) TouchDevice(ctx context.Context, deviceID, ip string) error {
+	_, err := s.SQL.ExecContext(ctx, `UPDATE devices SET last_ip = ?, last_seen_at = CURRENT_TIMESTAMP WHERE id = ?`, ip, deviceID)
+	return err
+}
+
+func (s *Store) RotateDeviceRefreshToken(ctx context.Context, deviceID, newRefreshHash, ip string) error {
+	_, err := s.SQL.ExecContext(ctx, `UPDATE devices SET refresh_token_hash = ?, last_ip = ?, last_seen_at = CURRENT_TIMESTAMP WHERE id = ? AND revoked_at IS NULL`, newRefreshHash, ip, deviceID)
+	return err
+}
+
+func (s *Store) RevokeDevice(ctx context.Context, deviceID string) error {
+	_, err := s.SQL.ExecContext(ctx, `UPDATE devices SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?`, deviceID)
+	return err
+}
+
+func (s *Store) ListDevicesByFamily(ctx context.Context, familyID string) ([]Device, error) {
+	rows, err := s.SQL.QueryContext(ctx, `
+		SELECT d.id, d.user_id, u.display_name, d.family_id, d.device_name, d.device_fingerprint, d.last_ip, d.last_seen_at, d.revoked_at, d.created_at
+		FROM devices d
+		JOIN users u ON u.id = d.user_id
+		WHERE d.family_id = ?
+		ORDER BY d.last_seen_at DESC
+	`, familyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Device
+	for rows.Next() {
+		var d Device
+		var revoked sql.NullTime
+		if err := rows.Scan(&d.ID, &d.UserID, &d.UserDisplayName, &d.FamilyID, &d.DeviceName, &d.DeviceFingerprint, &d.LastIP, &d.LastSeenAt, &revoked, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		if revoked.Valid {
+			t := revoked.Time
+			d.RevokedAt = &t
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// --- Conversations & Messages ---
+
+func (s *Store) CreateConversation(ctx context.Context, userID, familyID, title string) (*Conversation, error) {
+	if strings.TrimSpace(title) == "" {
+		title = "新对话"
+	}
+	now := time.Now().UTC()
+	c := &Conversation{
+		ID:        NewID("conv"),
+		UserID:    userID,
+		FamilyID:  familyID,
+		Title:     strings.TrimSpace(title),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO conversations (id, user_id, family_id, title, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)`,
+		c.ID, c.UserID, c.FamilyID, c.Title, c.CreatedAt, c.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s *Store) GetConversationForUser(ctx context.Context, convID, userID string) (*Conversation, error) {
+	var c Conversation
+	var pinned int
+	err := s.SQL.QueryRowContext(ctx,
+		`SELECT id, user_id, family_id, title, pinned, created_at, updated_at FROM conversations WHERE id = ? AND user_id = ? AND user_deleted_at IS NULL`,
+		convID, userID,
+	).Scan(&c.ID, &c.UserID, &c.FamilyID, &c.Title, &pinned, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.Pinned = pinned == 1
+	return &c, nil
+}
+
+func (s *Store) ListConversationsForUser(ctx context.Context, userID string, limit int) ([]Conversation, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT id, user_id, family_id, title, pinned, created_at, updated_at FROM conversations WHERE user_id = ? AND user_deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
+		userID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Conversation
+	for rows.Next() {
+		var c Conversation
+		var pinned int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.FamilyID, &c.Title, &pinned, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.Pinned = pinned == 1
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateConversation(ctx context.Context, convID, userID, title string, pinned *bool) error {
+	if title != "" {
+		if _, err := s.SQL.ExecContext(ctx, `UPDATE conversations SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ? AND user_deleted_at IS NULL`, strings.TrimSpace(title), convID, userID); err != nil {
+			return err
+		}
+	}
+	if pinned != nil {
+		p := 0
+		if *pinned {
+			p = 1
+		}
+		if _, err := s.SQL.ExecContext(ctx, `UPDATE conversations SET pinned = ? WHERE id = ? AND user_id = ? AND user_deleted_at IS NULL`, p, convID, userID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteConversation performs a frontend-only soft delete so the conversation disappears from the
+// member's mobile app while remaining intact in the backend hub for archive & habit summarization.
+func (s *Store) DeleteConversation(ctx context.Context, convID, userID string) error {
+	res, err := s.SQL.ExecContext(ctx, `UPDATE conversations SET user_deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ? AND user_deleted_at IS NULL`, convID, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AdminRestoreConversationForUser restores a frontend-deleted conversation back to the member's phone list.
+func (s *Store) AdminRestoreConversationForUser(ctx context.Context, convID, familyID string) error {
+	res, err := s.SQL.ExecContext(ctx, `UPDATE conversations SET user_deleted_at = NULL WHERE id = ? AND family_id = ?`, convID, familyID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AdminHardDeleteConversation permanently removes a conversation and its messages from the backend database.
+func (s *Store) AdminHardDeleteConversation(ctx context.Context, convID, familyID string) error {
+	res, err := s.SQL.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND family_id = ?`, convID, familyID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) AddMessage(ctx context.Context, m *Message) error {
+	if m.ID == "" {
+		m.ID = NewID("msg")
+	}
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = time.Now().UTC()
+	}
+	if m.MediaMetaJSON == "" {
+		m.MediaMetaJSON = "[]"
+	}
+	if m.ToolCallsJSON == "" {
+		m.ToolCallsJSON = "[]"
+	}
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO messages (id, conversation_id, user_id, family_id, role, content, media_meta_json, tool_calls_json, model, prompt_tokens, output_tokens, cost_usd, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ConversationID, m.UserID, m.FamilyID, m.Role, m.Content, m.MediaMetaJSON, m.ToolCallsJSON, m.Model, m.PromptTokens, m.OutputTokens, m.CostUSD, m.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	_, _ = s.SQL.ExecContext(ctx, `UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?`, m.ConversationID)
+	return nil
+}
+
+func (s *Store) ListMessages(ctx context.Context, convID string, limit int) ([]Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.SQL.QueryContext(ctx, `
+		SELECT id, conversation_id, user_id, family_id, role, content, media_meta_json, tool_calls_json, model, prompt_tokens, output_tokens, cost_usd, created_at
+		FROM (
+			SELECT id, conversation_id, user_id, family_id, role, content, media_meta_json, tool_calls_json, model, prompt_tokens, output_tokens, cost_usd, created_at
+			FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?
+		) ORDER BY created_at ASC
+	`, convID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.ConversationID, &m.UserID, &m.FamilyID, &m.Role, &m.Content, &m.MediaMetaJSON, &m.ToolCallsJSON, &m.Model, &m.PromptTokens, &m.OutputTokens, &m.CostUSD, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// --- Admin audit queries ---
+
+type AdminConversationView struct {
+	Conversation
+	UserDisplayName string `json:"user_display_name"`
+	MessageCount    int    `json:"message_count"`
+	UserDeleted     bool   `json:"user_deleted"`
+}
+
+func (s *Store) AdminListConversations(ctx context.Context, familyID, filterUserID, keyword string, limit int) ([]AdminConversationView, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	query := `
+		SELECT c.id, c.user_id, u.display_name, c.family_id, c.title, c.pinned, c.user_deleted_at, c.created_at, c.updated_at,
+		       (SELECT COUNT(1) FROM messages m WHERE m.conversation_id = c.id) AS msg_cnt
+		FROM conversations c
+		JOIN users u ON u.id = c.user_id
+		WHERE c.family_id = ?
+	`
+	args := []any{familyID}
+	if strings.TrimSpace(filterUserID) != "" {
+		query += ` AND c.user_id = ?`
+		args = append(args, strings.TrimSpace(filterUserID))
+	}
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		like := "%" + kw + "%"
+		query += ` AND (c.title LIKE ? OR EXISTS (SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id AND m2.content LIKE ?))`
+		args = append(args, like, like)
+	}
+	query += ` ORDER BY c.updated_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.SQL.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AdminConversationView
+	for rows.Next() {
+		var v AdminConversationView
+		var pinned int
+		var delAt sql.NullTime
+		if err := rows.Scan(&v.ID, &v.UserID, &v.UserDisplayName, &v.FamilyID, &v.Title, &pinned, &delAt, &v.CreatedAt, &v.UpdatedAt, &v.MessageCount); err != nil {
+			return nil, err
+		}
+		v.Pinned = pinned == 1
+		if delAt.Valid {
+			t := delAt.Time
+			v.UserDeletedAt = &t
+			v.UserDeleted = true
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// --- Shared Memories & Trips ---
+
+func (s *Store) ListSharedMemories(ctx context.Context, familyID string) ([]SharedMemory, error) {
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT id, family_id, category, title, region, content, updated_by, updated_at FROM shared_memories WHERE family_id = ? ORDER BY category ASC, updated_at DESC`,
+		familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SharedMemory
+	for rows.Next() {
+		var m SharedMemory
+		if err := rows.Scan(&m.ID, &m.FamilyID, &m.Category, &m.Title, &m.Region, &m.Content, &m.UpdatedBy, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertSharedMemory(ctx context.Context, m *SharedMemory) error {
+	if m.ID == "" {
+		m.ID = NewID("mem")
+	}
+	if m.Region == "" {
+		m.Region = "ALL"
+	}
+	if m.Category == "" {
+		m.Category = "note"
+	}
+	m.UpdatedAt = time.Now().UTC()
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO shared_memories (id, family_id, category, title, region, content, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET category = excluded.category, title = excluded.title, region = excluded.region, content = excluded.content, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+		m.ID, m.FamilyID, m.Category, m.Title, m.Region, m.Content, m.UpdatedBy, m.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) DeleteSharedMemory(ctx context.Context, familyID, id string) error {
+	_, err := s.SQL.ExecContext(ctx, `DELETE FROM shared_memories WHERE id = ? AND family_id = ?`, id, familyID)
+	return err
+}
+
+func (s *Store) ListSharedTrips(ctx context.Context, familyID string) ([]SharedTrip, error) {
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT id, family_id, title, trip_date, origin, destination, train_or_flight, passenger_note, details, created_by, created_at, updated_at FROM shared_trips WHERE family_id = ? ORDER BY trip_date ASC, created_at DESC`,
+		familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SharedTrip
+	for rows.Next() {
+		var t SharedTrip
+		if err := rows.Scan(&t.ID, &t.FamilyID, &t.Title, &t.TripDate, &t.Origin, &t.Destination, &t.TrainOrFlight, &t.PassengerNote, &t.Details, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertSharedTrip(ctx context.Context, t *SharedTrip) error {
+	now := time.Now().UTC()
+	if t.ID == "" {
+		t.ID = NewID("trip")
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO shared_trips (id, family_id, title, trip_date, origin, destination, train_or_flight, passenger_note, details, created_by, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET title = excluded.title, trip_date = excluded.trip_date, origin = excluded.origin, destination = excluded.destination, train_or_flight = excluded.train_or_flight, passenger_note = excluded.passenger_note, details = excluded.details, updated_at = excluded.updated_at`,
+		t.ID, t.FamilyID, t.Title, t.TripDate, t.Origin, t.Destination, t.TrainOrFlight, t.PassengerNote, t.Details, t.CreatedBy, t.CreatedAt, t.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) DeleteSharedTrip(ctx context.Context, familyID, id string) error {
+	_, err := s.SQL.ExecContext(ctx, `DELETE FROM shared_trips WHERE id = ? AND family_id = ?`, id, familyID)
+	return err
+}
+
+// --- Usage & Quota ---
+
+func (s *Store) RecordUsage(ctx context.Context, familyID, userID, convID, model string, promptTok, outputTok int, estimatedUSD float64) error {
+	_, err := s.SQL.ExecContext(ctx,
+		`INSERT INTO usage_logs (family_id, user_id, conversation_id, model, prompt_tokens, output_tokens, estimated_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+		familyID, userID, convID, model, promptTok, outputTok, estimatedUSD,
+	)
+	return err
+}
+
+func (s *Store) GetUsageSince(ctx context.Context, familyID string, since time.Time) (UsageSummary, error) {
+	var u UsageSummary
+	err := s.SQL.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(output_tokens),0), COUNT(1), COALESCE(SUM(estimated_usd),0)
+		 FROM usage_logs WHERE family_id = ? AND created_at >= ?`,
+		familyID, since.UTC(),
+	).Scan(&u.PromptTokens, &u.OutputTokens, &u.Requests, &u.EstimatedUSD)
+	return u, err
+}
+
+func (s *Store) GetUsageByMemberSince(ctx context.Context, familyID string, since time.Time) ([]MemberUsage, error) {
+	rows, err := s.SQL.QueryContext(ctx, `
+		SELECT u.id, u.display_name, COUNT(l.id), COALESCE(SUM(l.prompt_tokens),0), COALESCE(SUM(l.output_tokens),0), COALESCE(SUM(l.estimated_usd),0)
+		FROM users u
+		LEFT JOIN usage_logs l ON l.user_id = u.id AND l.created_at >= ?
+		WHERE u.family_id = ?
+		GROUP BY u.id, u.display_name
+		ORDER BY SUM(l.estimated_usd) DESC
+	`, since.UTC(), familyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemberUsage
+	for rows.Next() {
+		var m MemberUsage
+		if err := rows.Scan(&m.UserID, &m.DisplayName, &m.Requests, &m.PromptTokens, &m.OutputTokens, &m.EstimatedUSD); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetDailyUsage(ctx context.Context, familyID string, days int) ([]DailyUsage, error) {
+	if days <= 0 || days > 90 {
+		days = 30
+	}
+	since := time.Now().UTC().AddDate(0, 0, -days)
+	rows, err := s.SQL.QueryContext(ctx, `
+		SELECT strftime('%Y-%m-%d', created_at) AS day, COUNT(1), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(estimated_usd),0)
+		FROM usage_logs
+		WHERE family_id = ? AND created_at >= ?
+		GROUP BY day
+		ORDER BY day ASC
+	`, familyID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DailyUsage
+	for rows.Next() {
+		var d DailyUsage
+		if err := rows.Scan(&d.Day, &d.Requests, &d.PromptTokens, &d.OutputTokens, &d.EstimatedUSD); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}

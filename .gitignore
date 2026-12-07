@@ -1,0 +1,69 @@
+# Secrets, environment & certificates (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.csr
+*.srl
+*.jks
+*.keystore
+
+# Local runtime data & SQLite databases
+/data/
+server/data/
+dev-data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.age
+*.fabak
+*.tar.gz
+
+# Local AI / Trellis developer workflow files (contains personal workspace logs)
+.trellis/
+.agent/
+AGENTS.md
+
+# Build output directory (compiled server binaries & APKs)
+/bin/
+server/bin/
+server/dist/
+server/familyagent-server
+server/familyagent-server.exe
+server/certgen
+server/certgen.exe
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/captures/
+android/.cxx/
+*.iml
+*.apk
+*.aab
+
+# Python cache (for Stage 0 verification scripts)
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.swo

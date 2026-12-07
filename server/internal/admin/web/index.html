@@ -1,0 +1,1277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FamilyAgent 管理控制台</title>
+<style>
+:root{--bg:#f1f5f9;--card:#ffffff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--pri:#2563eb;--pri-d:#1d4ed8;--pri-soft:#eff6ff;--danger:#dc2626;--ok:#16a34a;--ok-soft:#dcfce7;--warn:#d97706;}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);font-size:14px}
+button{cursor:pointer;border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 14px;border-radius:8px;font-size:13px;font-weight:500;transition:all .15s}
+button:hover{background:#f8fafc;border-color:#cbd5e1}
+button.pri{background:var(--pri);color:#fff;border-color:var(--pri)}
+button.pri:hover{background:var(--pri-d)}
+button.ok{background:var(--ok);color:#fff;border-color:var(--ok)}
+button.danger{color:var(--danger);border-color:#fecaca;background:#fef2f2}
+button.danger:hover{background:#fee2e2}
+button.sm{padding:5px 10px;font-size:12px}
+input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:8px;font-size:13px;font-family:inherit;background:#fff;color:var(--ink)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pri);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+textarea{min-height:84px;resize:vertical}
+.hidden{display:none!important}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:380px;background:var(--card);padding:28px;border-radius:16px;box-shadow:0 10px 30px rgba(15,23,42,.08)}
+.login-card h1{margin:0 0 6px;font-size:20px}
+.login-card p{margin:0 0 18px;color:var(--muted)}
+.field{margin-bottom:13px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-weight:600}
+.layout{display:flex;min-height:100vh}
+.side{width:236px;background:#0f172a;color:#cbd5e1;padding:18px 12px;display:flex;flex-direction:column;gap:4px;flex-shrink:0}
+.brand{color:#fff;font-weight:700;font-size:17px;padding:6px 10px 16px;border-bottom:1px solid #1e293b;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+.nav-item{padding:10px 12px;border-radius:9px;cursor:pointer;font-size:13px;display:flex;align-items:center;justify-content:space-between}
+.nav-item:hover{background:#1e293b;color:#fff}
+.nav-item.active{background:var(--pri);color:#fff;font-weight:600}
+.main{flex:1;padding:24px 28px;max-width:1320px;overflow-x:auto}
+.top-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:12px;flex-wrap:wrap}
+.grid{display:grid;gap:14px}
+.grid-4{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+.grid-2{grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
+.prov-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px;margin-bottom:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px}
+.card h3{margin:0 0 12px;font-size:15px}
+/* CC-Switch Style Provider Cards */
+.pcard{background:#fff;border:1.5px solid var(--line);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px;transition:all .15s;position:relative}
+.pcard:hover{border-color:#93c5fd;box-shadow:0 6px 20px rgba(15,23,42,.06)}
+.pcard.active{border-color:var(--pri);background:linear-gradient(180deg,#f8fbff 0%,#ffffff 100%);box-shadow:0 8px 24px rgba(37,99,235,.10)}
+.pcard.disabled{opacity:.64;border-style:dashed;background:#f8fafc}
+.pcard-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.pcard-title{font-size:15px;font-weight:700;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.rank-pill{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:22px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:700;background:#e2e8f0;color:#334155}
+.rank-pill.top{background:var(--pri);color:#fff}
+.rank-pill.off{background:#cbd5e1;color:#475569}
+.dot{width:9px;height:9px;border-radius:50%;background:#cbd5e1;display:inline-block;flex-shrink:0}
+.dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(22,163,74,.18)}
+.model-chips{display:flex;flex-wrap:wrap;gap:6px}
+.model-chip{display:inline-flex;align-items:center;gap:5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:#f1f5f9;border:1px solid #e2e8f0;padding:4px 8px;border-radius:7px;color:#0f172a;font-weight:600;max-width:100%;word-break:break-all}
+.model-chip.primary{background:#eff6ff;border-color:#bfdbfe;color:#1e3a8a}
+.model-chip button{padding:1px 5px;font-size:11px;border-radius:5px;line-height:1.2}
+.key-pool{background:#f8fafc;border:1px solid var(--line);border-radius:9px;padding:8px 10px;font-size:12px;display:flex;flex-direction:column;gap:5px}
+.key-tags{display:flex;flex-wrap:wrap;gap:5px}
+.key-tag{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;padding:2px 7px;border-radius:6px;background:#dcfce7;color:#166534}
+.key-tag.cool{background:#fee2e2;color:#991b1b}
+.route-banner{background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:11px 14px;border-radius:11px;margin-bottom:16px;font-size:13px;line-height:1.6}
+.secret-mask{-webkit-text-security:disc}
+.pcard-meta{font-size:12px;color:var(--muted);line-height:1.6;word-break:break-all}
+.pcard-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--line);margin-top:auto}
+.preset-chip{padding:6px 11px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:#f8fafc;cursor:pointer}
+.preset-chip:hover{border-color:var(--pri);background:var(--pri-soft);color:var(--pri)}
+/* Modal */
+.modal-mask{position:fixed;inset:0;background:rgba(15,23,42,.5);display:flex;align-items:center;justify-content:center;padding:16px;z-index:100;backdrop-filter:blur(2px)}
+.modal{background:#fff;width:100%;max-width:720px;max-height:90vh;overflow-y:auto;border-radius:16px;padding:22px;box-shadow:0 20px 50px rgba(15,23,42,.25)}
+.modal-head{display:flex;justify-content:space-between;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--line);margin-bottom:14px}
+.stat-val{font-size:22px;font-weight:700;margin:4px 0}
+.muted{color:var(--muted);font-size:12px}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:#e2e8f0;color:#334155}
+.badge.ok{background:var(--ok-soft);color:#166534}
+.badge.pri{background:#dbeafe;color:#1e40af}
+.badge.warn{background:#fef3c7;color:#92400e}
+.badge.err{background:#fee2e2;color:#991b1b}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.split{display:grid;grid-template-columns:320px 1fr;gap:14px}
+.conv-item{padding:10px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;cursor:pointer}
+.conv-item:hover,.conv-item.active{border-color:var(--pri);background:var(--pri-soft)}
+.msg{padding:10px 12px;border-radius:10px;margin-bottom:10px;border:1px solid var(--line)}
+.msg.user{background:#eff6ff;border-color:#bfdbfe}
+.msg.assistant{background:#f8fafc}
+.msg pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;font-family:inherit}
+.toast{position:fixed;right:20px;bottom:20px;background:#0f172a;color:#fff;padding:11px 18px;border-radius:10px;font-size:13px;z-index:200;box-shadow:0 8px 24px rgba(0,0,0,.25);max-width:460px}
+.bar-track{height:8px;background:#e2e8f0;border-radius:99px;overflow:hidden;margin-top:6px}
+.bar-fill{height:100%;background:var(--pri)}
+.switch-row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px dashed var(--line)}
+.switch-row input{width:auto}
+.alert-box{background:#fef3c7;border:1px solid #fcd34d;color:#92400e;padding:12px 16px;border-radius:10px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:12px}
+.proxy-bar{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+@media(max-width:860px){.layout{flex-direction:column}.side{width:100%;flex-direction:row;overflow-x:auto}.split{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<div id="loginView" class="login-wrap">
+  <div class="login-card">
+    <h1>FamilyAgent 管理后台</h1>
+    <p>全配置可视化管理 · 无需手改配置文件</p>
+    <div class="field"><label>管理员账号</label><input id="loginUser" value="admin" /></div>
+    <div class="field"><label>密码</label><input id="loginPass" type="password" placeholder="首次密码见启动控制台" onkeydown="if(event.key==='Enter')doLogin()" /></div>
+    <div class="field"><label>2FA 验证码（开启后填写）</label><input id="loginTotp" placeholder="6 位动态数字（未开启留空）" onkeydown="if(event.key==='Enter')doLogin()" /></div>
+    <button class="pri" style="width:100%" onclick="doLogin()">登录控制台</button>
+    <div id="loginErr" class="muted" style="color:var(--danger);margin-top:10px"></div>
+  </div>
+</div>
+
+<div id="appView" class="layout hidden">
+  <aside class="side">
+    <div class="brand">🏠 FamilyAgent</div>
+    <div class="nav-item active" data-tab="dash" onclick="switchTab('dash')">📊 概览与额度</div>
+    <div class="nav-item" data-tab="providers" onclick="switchTab('providers')">⚡ 供应商切换 (Switch)</div>
+    <div class="nav-item" data-tab="settings" onclick="switchTab('settings')">⚙️ 通用工具与预算</div>
+    <div class="nav-item" data-tab="records" onclick="switchTab('records')">💬 成员完整记录</div>
+    <div class="nav-item" data-tab="profiles" onclick="switchTab('profiles')">👤 成员习惯画像</div>
+    <div class="nav-item" data-tab="family" onclick="switchTab('family')">🧠 记忆与共享行程</div>
+    <div class="nav-item" data-tab="members" onclick="switchTab('members')">👨‍👩‍👧 成员 / 设备 / 邀请码</div>
+    <div class="nav-item" data-tab="security" onclick="switchTab('security')">🔐 2FA 与一键导出</div>
+    <div class="nav-item" data-tab="update" onclick="switchTab('update')">🔄 版本与自动更新</div>
+    <div style="margin-top:auto;padding-top:12px;border-top:1px solid #1e293b">
+      <div id="adminWho" class="muted" style="color:#94a3b8;padding:4px 8px"></div>
+      <div id="serverVerTag" class="muted" style="color:#64748b;padding:0 8px 4px;font-size:11px"></div>
+      <button style="width:100%;margin-top:6px;background:#1e293b;color:#e2e8f0;border-color:#334155" onclick="doLogout()">退出登录</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Dashboard -->
+    <section id="tab-dash">
+      <div class="top-bar"><h2 style="margin:0">概览与额度监控</h2><button onclick="loadDashboard()">刷新数据</button></div>
+      <div id="noProviderAlert" class="alert-box hidden">
+        <span>⚠️ 尚未配置 AI 供应商，手机端暂无法对话。请点击右侧立即添加（支持 Gemini / OpenAI / DeepSeek / OpenRouter / 通义 / Ollama 等）。</span>
+        <button class="pri" onclick="switchTab('providers');openProviderModal()">立即添加供应商</button>
+      </div>
+      <div class="grid grid-4" id="dashCards"></div>
+      <div class="grid grid-2" style="margin-top:14px">
+        <div class="card"><h3>近 30 天估算消耗趋势 (USD)</h3><div id="dailyChart" class="muted">暂无数据</div></div>
+        <div class="card"><h3>本月分成员用量排行</h3><table><thead><tr><th>成员</th><th>请求数</th><th>Tokens (入/出)</th><th>估算费用</th></tr></thead><tbody id="memberUsageBody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- CC-Switch Style Provider Management -->
+    <section id="tab-providers" class="hidden">
+      <div class="top-bar">
+        <div>
+          <h2 style="margin:0">AI 供应商优先级与多模型 / 多 Key 容灾</h2>
+          <div class="muted" style="margin-top:4px">支持配置多个供应商按优先级自动切换（#1 → #2 → #3）、单个供应商配置多个备选模型及多 API Key 池（限流/失效自动冷却换 Key）。</div>
+        </div>
+        <div class="row">
+          <button onclick="loadProviders()">刷新状态</button>
+          <button class="pri" onclick="openProviderModal()">+ 添加供应商</button>
+        </div>
+      </div>
+
+      <div class="proxy-bar">
+        <span style="font-weight:600;font-size:13px">🌐 服务端出站代理（可选）：</span>
+        <input id="quickProxyUrl" style="max-width:300px" placeholder="如 http://127.0.0.1:7897（大陆本机直连海外 API 时填写）" />
+        <button class="sm pri" onclick="saveQuickProxy()">保存代理</button>
+        <span class="muted">留空表示直连或跟随系统环境变量</span>
+      </div>
+
+      <div id="routeBanner" class="route-banner hidden"></div>
+
+      <div id="providerCards" class="prov-grid"></div>
+    </section>
+
+    <!-- Global Tools, Search Keys & Budget Settings -->
+    <section id="tab-settings" class="hidden">
+      <div class="top-bar"><h2 style="margin:0">全球通用工具、搜索源与预算护栏</h2><button class="pri" onclick="saveSettings()">保存全部配置</button></div>
+      <div class="grid grid-2">
+        <div class="card">
+          <h3>通用工具开关（全球/全国通用，即时生效）</h3>
+          <div class="switch-row"><span>全球实时天气与预报（Open-Meteo + wttr.in 双源免 Key）</span><input type="checkbox" id="flagWeather" /></div>
+          <div class="switch-row"><span>全球 150+ 货币实时汇率换算（免 Key）</span><input type="checkbox" id="flagFX" /></div>
+          <div class="switch-row"><span>全球实时联网搜索（查任意城市公交/航班/新闻/攻略）</span><input type="checkbox" id="flagSearch" /></div>
+          <div class="switch-row"><span>全国铁路 12306 余票（手机本地查询插件，可选）</span><input type="checkbox" id="flag12306" /></div>
+          <div class="switch-row"><span>中国城市公交地铁路线（可选，需下方高德 Key）</span><input type="checkbox" id="flagCNTransit" /></div>
+          <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
+          <h3>扩展工具与搜索引擎 Key（留空表示不修改）</h3>
+          <div class="field"><label>Tavily Search API Key（状态：<span id="hasTavily"></span>）</label><input id="setTavilyKey" type="password" placeholder="推荐，不填默认免费 DuckDuckGo 兜底" /></div>
+          <div class="field"><label>Brave Search API Key（状态：<span id="hasBrave"></span>）</label><input id="setBraveKey" type="password" placeholder="可选" /></div>
+          <div class="field"><label>自建 SearXNG 地址（可选）</label><input id="setSearxUrl" placeholder="例如 https://search.example.com" /></div>
+          <div class="field"><label>高德地图 Web Key（可选，状态：<span id="hasAmap"></span>）</label><input id="setAmapKey" type="password" placeholder="仅启用国内公交规划时需要" /></div>
+        </div>
+
+        <div class="card">
+          <h3>预算硬熔断与系统提示词</h3>
+          <div class="row">
+            <div class="field" style="flex:1"><label>每日软提醒 (USD)</label><input id="setDaySoft" type="number" step="0.05" /></div>
+            <div class="field" style="flex:1"><label>每日硬熔断 (USD)</label><input id="setDayHard" type="number" step="0.05" /></div>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1"><label>每月软提醒 (USD)</label><input id="setMonSoft" type="number" step="0.5" /></div>
+            <div class="field" style="flex:1"><label>每月硬熔断 (USD)</label><input id="setMonHard" type="number" step="0.5" /></div>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1"><label>上下文历史消息条数</label><input id="setWindow" type="number" /></div>
+            <div class="field" style="flex:1"><label>短视频最大时长 (秒)</label><input id="setMaxVid" type="number" /></div>
+          </div>
+          <div class="field"><label>全局系统 Prompt</label><textarea id="setSysPrompt"></textarea></div>
+          <div class="field"><label>模式 B 免提电话口语 Prompt</label><textarea id="setVoicePrompt"></textarea></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Records -->
+    <section id="tab-records" class="hidden">
+      <div class="top-bar">
+        <div>
+          <h2 style="margin:0">成员完整对话记录（后端独立归档）</h2>
+          <div class="muted" style="margin-top:4px">前后端记录分离：成员在手机端删除对话仅清理手机列表，后端完整留存并标注「前端已删」，管理员可按需恢复或彻底清除。</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <select id="recUserFilter" style="max-width:200px"><option value="">全部成员</option></select>
+          <input id="recKeyword" style="max-width:280px" placeholder="按标题或消息关键词搜索..." />
+          <button class="pri" onclick="loadConversations()">检索</button>
+        </div>
+      </div>
+      <div class="split">
+        <div class="card" style="max-height:70vh;overflow-y:auto" id="convList">请选择或检索会话</div>
+        <div class="card" style="max-height:70vh;overflow-y:auto" id="msgList"><span class="muted">点击左侧会话查看完整记录、工具调用明细与单次消耗</span></div>
+      </div>
+    </section>
+
+    <!-- Member Personal Habit & Situation Profiles -->
+    <section id="tab-profiles" class="hidden">
+      <div class="top-bar">
+        <div>
+          <h2 style="margin:0">成员习惯与情况中枢</h2>
+          <div class="muted" style="margin-top:4px">基于后端完整归档自动/手动提炼每位成员的使用习惯、生活偏好与近期情况，并仅向该成员本人对话静默注入（严守成员隐私隔离）。</div>
+        </div>
+        <button onclick="loadProfilesTab()">刷新画像</button>
+      </div>
+
+      <div class="proxy-bar">
+        <label style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px;cursor:pointer">
+          <input type="checkbox" id="profAutoEnabled" style="width:auto" />
+          开启后台自动增量总结
+        </label>
+        <span class="muted">每新增</span>
+        <input id="profInterval" type="number" min="3" max="50" style="width:74px" value="6" />
+        <span class="muted">条成员提问自动更新（且间隔 ≥10 分钟）</span>
+        <button class="sm pri" onclick="saveProfileAutoRule()">保存规则</button>
+      </div>
+
+      <div id="profilesGrid" class="grid grid-2"></div>
+    </section>
+
+    <!-- Family Memory & Trips -->
+    <section id="tab-family" class="hidden">
+      <div class="top-bar"><h2 style="margin:0">家庭共享记忆 & 共享行程</h2></div>
+      <div class="grid grid-2">
+        <div class="card">
+          <h3>新增家庭共享记忆</h3>
+          <div class="field"><select id="memCat"><option value="place">常用地点</option><option value="preference">出行/生活偏好</option><option value="note">家庭备注</option></select></div>
+          <div class="field"><input id="memTitle" placeholder="标题，如：家里住址 / 常用机场或车站 / 忌口偏好" /></div>
+          <div class="field"><textarea id="memContent" placeholder="具体内容，AI 对话时会自动结合记忆"></textarea></div>
+          <button class="pri" onclick="saveMemory()">保存共享记忆</button>
+          <hr style="border:none;border-top:1px solid var(--line);margin:16px 0" />
+          <table><thead><tr><th>标题</th><th>分类</th><th>内容</th><th></th></tr></thead><tbody id="memBody"></tbody></table>
+        </div>
+
+        <div class="card">
+          <h3>新增家庭共享行程</h3>
+          <div class="row" style="margin-bottom:8px">
+            <input id="tripTitle" style="flex:2" placeholder="标题，如：高铁/航班出行" />
+            <input id="tripDate" type="date" style="flex:1" />
+          </div>
+          <div class="row" style="margin-bottom:8px">
+            <input id="tripOrigin" style="flex:1" placeholder="出发地" />
+            <input id="tripDest" style="flex:1" placeholder="目的地" />
+            <input id="tripCode" style="flex:1" placeholder="车次/航班" />
+          </div>
+          <div class="field"><input id="tripNote" placeholder="时间、座位或登机/检票备注（勿填证件号）" /></div>
+          <button class="pri" onclick="saveTrip()">保存行程</button>
+          <hr style="border:none;border-top:1px solid var(--line);margin:16px 0" />
+          <table><thead><tr><th>日期</th><th>行程</th><th>备注</th><th></th></tr></thead><tbody id="tripBody"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Members, Devices, Invites -->
+    <section id="tab-members" class="hidden">
+      <div class="top-bar"><h2 style="margin:0">成员、设备风控与邀请码</h2></div>
+      <div class="card">
+        <h3>签发一次性家庭邀请码（手机输入 8 位字母数字即可，无需输入横杠）</h3>
+        <div class="row">
+          <input id="invName" style="max-width:200px" placeholder="成员称呼提示，如：爸 / 妈" />
+          <select id="invRole" style="max-width:140px"><option value="member">普通成员</option><option value="admin">管理员</option></select>
+          <input id="invTtl" type="number" value="10" style="max-width:110px" />
+          <button class="pri" onclick="createInvite()">生成邀请码</button>
+        </div>
+        <div id="newInviteBox" style="margin-top:12px"></div>
+        <table style="margin-top:12px"><thead><tr><th>邀请码</th><th>称呼提示</th><th>状态</th><th>过期时间</th></tr></thead><tbody id="inviteBody"></tbody></table>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card"><h3>家庭成员</h3><table><thead><tr><th>称呼</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody id="userBody"></tbody></table></div>
+        <div class="card"><h3>已绑定手机设备（丢失可秒级踢出）</h3><table><thead><tr><th>设备</th><th>成员</th><th>最近 IP / 活跃</th><th>操作</th></tr></thead><tbody id="deviceBody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- Security & Backup -->
+    <section id="tab-security" class="hidden">
+      <div class="top-bar"><h2 style="margin:0">安全设置、2FA 与一键迁移导出</h2></div>
+      <div class="grid grid-2">
+        <div class="card">
+          <h3>一键在线热导出迁移包（含全部供应商 Key、记录与记忆）</h3>
+          <p class="muted">采用 SQLite VACUUM INTO 不停服热备份 + scrypt + AES-256-GCM 加密打包，换新服务器运行 <code>familyagent-server restore</code> 5 分钟无痛还原。</p>
+          <div class="field"><label>备份加密口令（强烈建议设置强口令）</label><input id="bakPass" type="password" placeholder="输入加密口令（留空将导出明文 .tar.gz）" /></div>
+          <div class="switch-row"><span>同时打包 .env 启动文件（可选）</span><input type="checkbox" id="bakIncEnv" /></div>
+          <button class="pri" style="margin-top:12px" onclick="exportBackup()">导出并下载备份包</button>
+        </div>
+
+        <div class="card">
+          <h3>管理员密码 & 2FA (TOTP)</h3>
+          <div class="field"><label>当前密码</label><input id="oldPwd" type="password" /></div>
+          <div class="field"><label>新密码（至少 8 位）</label><input id="newPwd" type="password" /></div>
+          <button onclick="changePassword()">修改管理员密码</button>
+          <hr style="border:none;border-top:1px solid var(--line);margin:16px 0" />
+          <div class="row"><strong id="totpState">2FA 状态检测中...</strong><button onclick="setupTOTP()">生成 / 重置 2FA 密钥</button><button class="danger" onclick="disableTOTP()">关闭 2FA</button></div>
+          <div id="totpSetupBox" class="hidden" style="margin-top:10px;background:#f8fafc;padding:10px;border-radius:8px">
+            <div class="muted">将下方密钥录入 Google Authenticator / Bitwarden / 1Password：</div>
+            <code id="totpSecretOut" style="display:block;font-size:15px;margin:6px 0;word-break:break-all"></code>
+            <div class="row"><input id="totpVerifyCode" style="max-width:180px" placeholder="输入 6 位验证码" /><button class="pri" onclick="enableTOTP()">验证并开启 2FA</button></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- GitHub Auto / Incremental Update Center -->
+    <section id="tab-update" class="hidden">
+      <div class="top-bar">
+        <div>
+          <h2 style="margin:0">GitHub 前后端增量更新中心</h2>
+          <div class="muted" style="margin-top:4px">支持 ETag 增量版本检测、HTTP Range 断点续传、SHA-256 完整性校验、服务端原子热替换与回滚，以及手机端免梯子中转 OTA 升级。</div>
+        </div>
+        <button class="pri" onclick="loadUpdateTab(true)">🔍 立即检查 GitHub 更新</button>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <h3>当前服务端版本</h3>
+          <div id="updCurrentBox" class="muted">加载中...</div>
+          <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
+          <h3>GitHub 更新源设置</h3>
+          <div class="field"><label>GitHub 仓库（owner/repo）</label><input id="updRepo" placeholder="kbkkb/FamilyAgent" /></div>
+          <div class="field"><label>可选下载加速镜像前缀（大陆直连可选填）</label><input id="updMirror" placeholder="留空直连或走服务端出站代理；例如 https://gh-proxy.com/" /></div>
+          <div class="switch-row"><span>开启后台定时增量检测（每 6 小时 ETag 检查）</span><input type="checkbox" id="updAutoCheck" checked /></div>
+          <button class="pri" style="margin-top:12px" onclick="saveUpdateConfig()">保存更新源设置</button>
+        </div>
+
+        <div class="card">
+          <h3>最新 GitHub Release 状态</h3>
+          <div id="updLatestBox" class="muted">点击右上角按钮检查最新发版...</div>
+          <div id="updProgressWrap" class="hidden" style="margin-top:12px;background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px">
+            <div class="row" style="justify-content:space-between"><strong id="updProgMsg">准备中...</strong><span id="updProgPct" class="muted">0%</span></div>
+            <div class="bar-track"><div id="updProgBar" class="bar-fill" style="width:0%"></div></div>
+          </div>
+          <div id="updActions" class="row" style="margin-top:14px"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- CC-Switch Style Provider Config Modal -->
+<div id="provModal" class="modal-mask hidden" onclick="if(event.target===this)closeProviderModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="provModalTitle" style="margin:0">添加 AI 供应商</h3>
+      <button class="sm" onclick="closeProviderModal()">✕ 关闭</button>
+    </div>
+
+    <div class="field">
+      <label>快捷选择主流供应商预设（自动填入标准协议与接口地址）</label>
+      <div class="row">
+        <span class="preset-chip" onclick="fillPreset('gemini')">Google Gemini (原生推荐)</span>
+        <span class="preset-chip" onclick="fillPreset('gemini_oai')">Gemini (OpenAI 兼容)</span>
+        <span class="preset-chip" onclick="fillPreset('openai')">OpenAI 官方</span>
+        <span class="preset-chip" onclick="fillPreset('deepseek')">DeepSeek</span>
+        <span class="preset-chip" onclick="fillPreset('openrouter')">OpenRouter</span>
+        <span class="preset-chip" onclick="fillPreset('siliconflow')">硅基流动 SiliconFlow</span>
+        <span class="preset-chip" onclick="fillPreset('qwen')">通义千问 DashScope</span>
+        <span class="preset-chip" onclick="fillPreset('ark')">火山方舟 / 豆包</span>
+        <span class="preset-chip" onclick="fillPreset('zhipu')">智谱 GLM</span>
+        <span class="preset-chip" onclick="fillPreset('kimi')">Moonshot Kimi</span>
+        <span class="preset-chip" onclick="fillPreset('ollama')">本地 Ollama</span>
+      </div>
+    </div>
+
+    <input type="hidden" id="provId" />
+    <div class="grid grid-2">
+      <div class="field"><label>供应商名称</label><input id="provName" placeholder="如：Google AI Pro / DeepSeek" /></div>
+      <div class="field">
+        <label>接口协议</label>
+        <select id="provProtocol" onchange="onProtocolChange()">
+          <option value="gemini">Gemini 原生协议（推荐用于 Google 官方，全多模态+搜索）</option>
+          <option value="openai">OpenAI 兼容协议（GPT / DeepSeek / 中转站 / 国内模型 / Ollama）</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>API Base URL <span id="urlHint" class="muted"></span></label>
+      <input id="provBaseUrl" placeholder="https://generativelanguage.googleapis.com" />
+    </div>
+
+    <div class="field">
+      <div class="row" style="justify-content:space-between;margin-bottom:5px">
+        <label style="margin:0">API Key 池（每行一个 Key，支持多 Key 自动容灾轮换）</label>
+        <button type="button" class="sm" onclick="toggleKeyVis()">👁 显隐内容</button>
+      </div>
+      <div id="existingKeysBox" class="hidden" style="background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px">
+        <div id="existingKeysList" class="muted" style="margin-bottom:6px"></div>
+        <select id="provKeyMode">
+          <option value="preserve">保持现有 Key 池（下方留空则不变；填写则覆盖替换）</option>
+          <option value="append">追加模式（保留已有 Key，并将下方新 Key 追加进池）</option>
+          <option value="replace">替换模式（清空已有 Key，仅使用下方填写的 Key）</option>
+        </select>
+      </div>
+      <textarea id="provKeys" class="secret-mask" rows="3" placeholder="每行粘贴一个 API Key（如多账号/多项目 Key）；单个 Key 触发 429 限流、401 失效或 402 欠费时会自动冷却并切换下一个 Key（本地 Ollama 可留空）"></textarea>
+    </div>
+
+    <div class="field">
+      <label>模型优先级队列（从左到右依次尝试，1 号为首选，失败自动降级到备选模型）</label>
+      <div class="row" style="flex-wrap:nowrap">
+        <input id="provModelInput" placeholder="输入模型 ID，如 gemini-2.5-flash，按回车或点【+ 添加】" onkeydown="if(event.key==='Enter'){event.preventDefault();addModalModel();}" />
+        <button type="button" onclick="addModalModel()" style="white-space:nowrap">+ 添加</button>
+        <button type="button" class="pri" onclick="fetchModelsInModal()" style="white-space:nowrap">🔄 拉取模型</button>
+      </div>
+      <div id="fetchedModelsWrap" class="hidden" style="margin-top:8px">
+        <select id="fetchedModelsSelect" onchange="if(this.value){addModalModel(this.value);this.value='';}"></select>
+      </div>
+      <div id="modalModelsList" class="model-chips" style="margin-top:8px"></div>
+    </div>
+
+    <div class="grid grid-2">
+      <div>
+        <div class="row">
+          <div class="field" style="flex:1"><label>优先级（越小越优先）</label><input id="provPriority" type="number" min="1" step="1" value="1" /></div>
+          <div class="field" style="flex:1"><label>输入价 ($/1M)</label><input id="provInPrice" type="number" step="0.01" value="0.30" /></div>
+          <div class="field" style="flex:1"><label>输出价 ($/1M)</label><input id="provOutPrice" type="number" step="0.01" value="2.50" /></div>
+        </div>
+      </div>
+      <div>
+        <div class="switch-row"><span>参与路由启用（关闭后跳过该供应商）</span><input type="checkbox" id="provEnabled" checked /></div>
+        <div class="switch-row"><span>原生音频 & 短视频能力</span><input type="checkbox" id="provAudio" checked /></div>
+        <div class="switch-row"><span>Gemini 原生联网搜索</span><input type="checkbox" id="provSearch" checked /></div>
+      </div>
+    </div>
+
+    <div class="switch-row" style="border-bottom:none"><span>保存后立即置顶为 #1 首选主供应商</span><input type="checkbox" id="provActive" checked /></div>
+
+    <div id="draftTestBox" class="hidden" style="margin:10px 0;padding:10px 12px;border-radius:8px;font-size:12px"></div>
+
+    <div class="row" style="justify-content:space-between;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+      <button type="button" onclick="testDraftInModal()">⚡ 保存前测试连接</button>
+      <div class="row">
+        <button type="button" onclick="closeProviderModal()">取消</button>
+        <button type="button" class="pri" onclick="saveProvider()">保存供应商</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let cachedProviders = [];
+function toast(msg){const t=$('toast');t.textContent=msg;t.classList.remove('hidden');setTimeout(()=>t.classList.add('hidden'),3200);}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+async function api(url, opts={}){
+  const res = await fetch(url, {headers:{'Content-Type':'application/json',...(opts.headers||{})}, ...opts});
+  if(res.status===401 && !url.endsWith('/login')){showLogin(); throw new Error('unauthorized');}
+  const ct = res.headers.get('content-type')||'';
+  if(ct.includes('application/json')){
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
+    return data;
+  }
+  if(!res.ok) throw new Error('HTTP '+res.status);
+  return res;
+}
+
+function showLogin(){$('loginView').classList.remove('hidden');$('appView').classList.add('hidden');}
+function showApp(me){
+  $('loginView').classList.add('hidden');$('appView').classList.remove('hidden');
+  $('adminWho').textContent = `管理员：${me.username}`;
+  $('serverVerTag').textContent = me.server_version ? `Server ${me.server_version}` : '';
+  $('totpState').textContent = me.totp_enabled ? '2FA 状态：已开启 ✅' : '2FA 状态：未开启';
+  loadDashboard();
+}
+
+async function init(){ try{ showApp(await api('/admin/api/me')); }catch{ showLogin(); } }
+async function doLogin(){
+  $('loginErr').textContent='';
+  try{
+    await api('/admin/api/login',{method:'POST',body:JSON.stringify({username:$('loginUser').value,password:$('loginPass').value,totp_code:$('loginTotp').value})});
+    showApp(await api('/admin/api/me'));
+  }catch(e){$('loginErr').textContent=e.message;}
+}
+async function doLogout(){await api('/admin/api/logout',{method:'POST'});showLogin();}
+
+function switchTab(name){
+  document.querySelectorAll('section[id^="tab-"]').forEach(s=>s.classList.add('hidden'));
+  $('tab-'+name).classList.remove('hidden');
+  document.querySelectorAll('.nav-item').forEach(n=>n.classList.toggle('active', n.dataset.tab===name));
+  if(name==='dash') loadDashboard();
+  if(name==='providers') loadProviders();
+  if(name==='settings') loadSettings();
+  if(name==='records') loadRecordsTab();
+  if(name==='profiles') loadProfilesTab();
+  if(name==='family') loadFamilyTab();
+  if(name==='members') loadMembersTab();
+  if(name==='update') loadUpdateTab(false);
+}
+
+async function loadDashboard(){
+  const d = await api('/admin/api/dashboard');
+  $('noProviderAlert').classList.toggle('hidden', !!d.has_provider);
+  const b = d.budget;
+  const dayPct = Math.min(100, b.daily_hard_usd>0 ? (b.daily_used_usd/b.daily_hard_usd*100) : 0);
+  const monPct = Math.min(100, b.monthly_hard_usd>0 ? (b.monthly_used_usd/b.monthly_hard_usd*100) : 0);
+  $('dashCards').innerHTML = `
+    <div class="card"><div class="muted">${esc(d.active_provider)}</div><div class="stat-val" style="font-size:17px">${esc(d.active_model)}</div><span class="badge ${b.allowed?'ok':'err'}">${b.allowed?'运行正常':'已触发熔断'}</span></div>
+    <div class="card"><div class="muted">今日估算消耗 / 硬上限</div><div class="stat-val">$${b.daily_used_usd.toFixed(4)}</div><div class="muted">上限 $${b.daily_hard_usd.toFixed(2)}</div><div class="bar-track"><div class="bar-fill" style="width:${dayPct}%"></div></div></div>
+    <div class="card"><div class="muted">本月估算消耗 / 硬上限</div><div class="stat-val">$${b.monthly_used_usd.toFixed(4)}</div><div class="muted">上限 $${b.monthly_hard_usd.toFixed(2)}</div><div class="bar-track"><div class="bar-fill" style="width:${monPct}%"></div></div></div>
+    <div class="card"><div class="muted">家庭成员 / 在线设备</div><div class="stat-val">${d.member_count} / ${d.active_devices}</div><div class="muted">可在成员页一键踢出设备</div></div>
+  `;
+  $('memberUsageBody').innerHTML = (d.usage_by_member||[]).map(m=>`<tr><td>${esc(m.display_name)}</td><td>${m.requests}</td><td>${m.prompt_tokens} / ${m.output_tokens}</td><td>$${m.estimated_usd.toFixed(4)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">暂无调用记录</td></tr>';
+  const days = d.daily_usage_30d||[];
+  if(!days.length){$('dailyChart').textContent='近 30 天暂无调用消耗';return;}
+  const maxV = Math.max(...days.map(x=>x.estimated_usd), 0.001);
+  const w = Math.max(300, days.length*22), h=140;
+  const bars = days.map((x,i)=>{
+    const bh = Math.max(3, Math.round((x.estimated_usd/maxV)*(h-28)));
+    return `<g><rect x="${i*22+4}" y="${h-20-bh}" width="14" height="${bh}" rx="3" fill="#2563eb"><title>${x.day}: $${x.estimated_usd.toFixed(4)} (${x.requests}次)</title></rect><text x="${i*22+11}" y="${h-4}" font-size="9" text-anchor="middle" fill="#64748b">${x.day.slice(5)}</text></g>`;
+  }).join('');
+  $('dailyChart').innerHTML = `<svg width="100%" viewBox="0 0 ${w} ${h}" style="max-height:160px">${bars}</svg>`;
+}
+
+// --- Multi-Provider Priority, Multi-Model & Multi-Key Logic ---
+let modalModels = [];
+const presets = {
+  gemini:      {name:'Google Gemini', protocol:'gemini', url:'https://generativelanguage.googleapis.com', models:['gemini-2.5-flash','gemini-2.5-flash-lite'], inP:0.30, outP:2.50, a:true, s:true},
+  gemini_oai:  {name:'Gemini (OpenAI 兼容)', protocol:'openai', url:'https://generativelanguage.googleapis.com/v1beta/openai', models:['gemini-2.5-flash','gemini-2.5-flash-lite'], inP:0.30, outP:2.50, a:true, s:false},
+  openai:      {name:'OpenAI', protocol:'openai', url:'https://api.openai.com/v1', models:['gpt-4o-mini','gpt-4.1-mini'], inP:0.15, outP:0.60, a:true, s:false},
+  deepseek:    {name:'DeepSeek', protocol:'openai', url:'https://api.deepseek.com/v1', models:['deepseek-chat','deepseek-reasoner'], inP:0.27, outP:1.10, a:false, s:false},
+  openrouter:  {name:'OpenRouter', protocol:'openai', url:'https://openrouter.ai/api/v1', models:['google/gemini-2.5-flash','openai/gpt-4o-mini'], inP:0.30, outP:2.50, a:true, s:false},
+  siliconflow: {name:'硅基流动 SiliconFlow', protocol:'openai', url:'https://api.siliconflow.cn/v1', models:['Qwen/Qwen2.5-72B-Instruct','deepseek-ai/DeepSeek-V3'], inP:0.20, outP:0.60, a:false, s:false},
+  qwen:        {name:'通义千问 DashScope', protocol:'openai', url:'https://dashscope.aliyuncs.com/compatible-mode/v1', models:['qwen-plus','qwen-turbo'], inP:0.15, outP:0.60, a:false, s:false},
+  ark:         {name:'火山方舟 / 豆包', protocol:'openai', url:'https://ark.cn-beijing.volces.com/api/v3', models:['doubao-1-5-pro-32k-250115'], inP:0.15, outP:0.40, a:false, s:false},
+  zhipu:       {name:'智谱 GLM', protocol:'openai', url:'https://open.bigmodel.cn/api/paas/v4', models:['glm-4-flash','glm-4-plus'], inP:0.05, outP:0.05, a:false, s:false},
+  kimi:        {name:'Moonshot Kimi', protocol:'openai', url:'https://api.moonshot.cn/v1', models:['moonshot-v1-8k'], inP:0.20, outP:0.20, a:false, s:false},
+  ollama:      {name:'本地 Ollama', protocol:'openai', url:'http://127.0.0.1:11434/v1', models:['qwen2.5:7b'], inP:0, outP:0, a:false, s:false}
+};
+
+function renderModalModels(){
+  const wrap = $('modalModelsList');
+  if(!modalModels.length){
+    wrap.innerHTML = '<span class="muted">暂无模型，请在上方输入模型 ID 点击【+ 添加】，或点【🔄 拉取模型】直接点选</span>';
+    return;
+  }
+  wrap.innerHTML = modalModels.map((m,i)=>`
+    <span class="model-chip ${i===0?'primary':''}">
+      <span>${i+1}. ${esc(m)}${i===0?' (首选)':''}</span>
+      ${i>0?`<button type="button" title="前移优先级" onclick="moveModalModel(${i},-1)">←</button>`:''}
+      ${i<modalModels.length-1?`<button type="button" title="后移优先级" onclick="moveModalModel(${i},1)">→</button>`:''}
+      <button type="button" title="移除模型" onclick="removeModalModel(${i})">✕</button>
+    </span>
+  `).join('');
+}
+function addModalModel(explicitVal){
+  const val = String(explicitVal!==undefined ? explicitVal : $('provModelInput').value).trim();
+  if(!val) return;
+  if(!modalModels.includes(val)){
+    modalModels.push(val);
+    renderModalModels();
+  }
+  if(explicitVal===undefined) $('provModelInput').value='';
+}
+function moveModalModel(idx, delta){
+  const target = idx + delta;
+  if(target<0 || target>=modalModels.length) return;
+  const tmp = modalModels[idx]; modalModels[idx] = modalModels[target]; modalModels[target] = tmp;
+  renderModalModels();
+}
+function removeModalModel(idx){
+  modalModels.splice(idx, 1);
+  renderModalModels();
+}
+function collectModalModels(){
+  const pending = $('provModelInput').value.trim();
+  const out = [...modalModels];
+  if(pending && !out.includes(pending)) out.push(pending);
+  return out;
+}
+
+function onProtocolChange(){
+  const p = $('provProtocol').value;
+  $('urlHint').textContent = p==='gemini' ? '（官方填 https://generativelanguage.googleapis.com，无需加 /v1beta）' : '（如 https://api.openai.com/v1 或 https://.../v1beta/openai）';
+}
+function fillPreset(k){
+  const p = presets[k]; if(!p) return;
+  $('provName').value=p.name; $('provProtocol').value=p.protocol; $('provBaseUrl').value=p.url;
+  modalModels = [...p.models]; $('provModelInput').value=''; renderModalModels();
+  $('provInPrice').value=p.inP; $('provOutPrice').value=p.outP;
+  $('provAudio').checked=p.a; $('provSearch').checked=p.s;
+  onProtocolChange();
+}
+function toggleKeyVis(){$('provKeys').classList.toggle('secret-mask');}
+
+function openProviderModal(p=null, isClone=false){
+  $('fetchedModelsWrap').classList.add('hidden');
+  $('draftTestBox').classList.add('hidden');
+  $('provKeys').classList.add('secret-mask');
+  $('provModelInput').value='';
+  if(p){
+    $('provId').value = isClone ? '' : p.id;
+    $('provModalTitle').textContent = isClone ? ('复制供应商：'+p.name) : ('编辑供应商：'+p.name);
+    $('provName').value = isClone ? (p.name + ' 副本') : p.name;
+    $('provProtocol').value = p.protocol;
+    $('provBaseUrl').value = p.base_url;
+    $('provKeys').value = '';
+    if(!isClone && p.key_count > 0){
+      $('existingKeysBox').classList.remove('hidden');
+      $('existingKeysList').textContent = `当前已存 ${p.key_count} 个 Key：${(p.api_keys_masked||[]).join(' 、 ')}`;
+      $('provKeyMode').value = 'preserve';
+    } else {
+      $('existingKeysBox').classList.add('hidden');
+      $('provKeyMode').value = 'replace';
+    }
+    modalModels = (p.models && p.models.length) ? [...p.models] : (p.default_model ? [p.default_model] : []);
+    renderModalModels();
+    $('provPriority').value = isClone ? (cachedProviders.length + 1) : (p.priority || 1);
+    $('provEnabled').checked = isClone ? true : (p.enabled !== false);
+    $('provInPrice').value = p.input_price_per_m;
+    $('provOutPrice').value = p.output_price_per_m;
+    $('provAudio').checked = p.supports_audio;
+    $('provSearch').checked = p.supports_web_search;
+    $('provActive').checked = isClone ? false : p.is_active;
+  } else {
+    $('provId').value='';
+    $('provModalTitle').textContent='添加新 AI 供应商';
+    $('existingKeysBox').classList.add('hidden');
+    $('provKeyMode').value='replace';
+    fillPreset('gemini');
+    $('provKeys').value='';
+    $('provPriority').value = cachedProviders.length + 1;
+    $('provEnabled').checked = true;
+    $('provActive').checked = cachedProviders.length === 0;
+  }
+  onProtocolChange();
+  $('provModal').classList.remove('hidden');
+}
+function closeProviderModal(){$('provModal').classList.add('hidden');}
+
+async function fetchModelsInModal(){
+  const box = $('draftTestBox');
+  box.className=''; box.style.background='#eff6ff'; box.style.color='#1e40af';
+  box.textContent='正在从供应商接口拉取可用模型列表...';
+  box.classList.remove('hidden');
+  try{
+    const d = await api('/admin/api/providers/fetch-models',{method:'POST',body:JSON.stringify({
+      id:$('provId').value, protocol:$('provProtocol').value, base_url:$('provBaseUrl').value, api_key:$('provKeys').value
+    })});
+    const list = d.models||[];
+    if(!list.length){box.textContent='接口连通但未返回模型列表，请手动输入模型 ID 添加'; return;}
+    $('fetchedModelsSelect').innerHTML = `<option value="">👇 拉取到 ${list.length} 个可用模型，点选依次追加到下方队列...</option>` + list.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    $('fetchedModelsWrap').classList.remove('hidden');
+    box.style.background='#dcfce7'; box.style.color='#166534';
+    box.textContent=`✅ 成功拉取 ${list.length} 个模型！点选上方下拉框可连续追加多个备选模型，再用 ← / → 调整顺序。`;
+  }catch(e){
+    box.style.background='#fee2e2'; box.style.color='#991b1b';
+    box.textContent='❌ ' + e.message + '（若是海外供应商且你在大陆本机测试，请先在列表页上方填写代理如 http://127.0.0.1:7897）';
+  }
+}
+
+async function testDraftInModal(){
+  const models = collectModalModels();
+  const box = $('draftTestBox');
+  box.style.background='#eff6ff'; box.style.color='#1e40af';
+  box.textContent='⚡ 正在用首个模型与首个 Key 发送真实测试请求...';
+  box.classList.remove('hidden');
+  try{
+    const r = await api('/admin/api/providers/test-draft',{method:'POST',body:JSON.stringify({
+      id:$('provId').value, protocol:$('provProtocol').value, base_url:$('provBaseUrl').value,
+      api_key:$('provKeys').value, default_model:models[0]||''
+    })});
+    if(r.ok){
+      box.style.background='#dcfce7'; box.style.color='#166534';
+      box.textContent=`✅ 连接成功 (${esc(models[0])})！耗时 ${r.latency_ms}ms，模型回复：${r.reply||'OK'}`;
+    } else {
+      box.style.background='#fee2e2'; box.style.color='#991b1b';
+      box.textContent=`❌ 连接失败 (${r.latency_ms}ms)：${r.error}`;
+    }
+  }catch(e){
+    box.style.background='#fee2e2'; box.style.color='#991b1b';
+    box.textContent='❌ ' + e.message;
+  }
+}
+
+async function loadProviders(){
+  const [d, s] = await Promise.all([api('/admin/api/providers'), api('/admin/api/settings')]);
+  $('quickProxyUrl').value = s.http_proxy_url || '';
+  cachedProviders = d.items||[];
+  const banner = $('routeBanner');
+  if(!cachedProviders.length){
+    banner.classList.add('hidden');
+    $('providerCards').innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;padding:36px"><p class="muted">还没有配置任何供应商</p><button class="pri" onclick="openProviderModal()">+ 添加第一个 AI 供应商</button></div>`;
+    return;
+  }
+  const enabledList = cachedProviders.filter(x=>x.enabled!==false);
+  if(enabledList.length){
+    const chainStr = enabledList.map((p,i)=>{
+      const mc = (p.models&&p.models.length)?p.models.length:1;
+      const kc = p.key_count ? `${p.healthy_keys}/${p.key_count} Key` : '免 Key';
+      return `<strong>#${i+1} ${esc(p.name)}</strong> (${mc}模型·${kc})`;
+    }).join(' → ');
+    banner.innerHTML = `🔀 <strong>当前自动容灾链路：</strong>${chainStr}<div class="muted" style="color:#1e40af;margin-top:3px">请求失败/限流时按「同供应商切下一健康 Key → 同供应商切下一备选模型 → 切下一优先级供应商」三级自动无缝接管。</div>`;
+    banner.classList.remove('hidden');
+  } else {
+    banner.innerHTML = '⚠️ 所有供应商均已停用，手机端当前无法发起对话，请至少启用一个供应商。';
+    banner.classList.remove('hidden');
+  }
+
+  let enabledRank = 0;
+  $('providerCards').innerHTML = cachedProviders.map((p, idx)=>{
+    const isEnabled = p.enabled !== false;
+    const rank = isEnabled ? (++enabledRank) : 0;
+    const isTop = isEnabled && rank === 1;
+    const models = (p.models && p.models.length) ? p.models : [p.default_model];
+    const modelHtml = models.map((m, mi)=>`<span class="model-chip ${mi===0?'primary':''}">${mi+1}. ${esc(m)}</span>`).join('');
+    let keyPoolHtml = '';
+    if(!p.key_count){
+      keyPoolHtml = `<div class="key-pool"><span>🔑 Key 池：<strong>免 Key</strong>（本地模型）</span></div>`;
+    } else {
+      const tags = (p.key_health||[]).map(kh=>`<span class="key-tag ${kh.healthy?'':'cool'}" title="${esc(kh.last_reason||'正常可用')}">${esc(kh.masked)}${kh.healthy?'':' · 冷却'+kh.cooldown_seconds+'s'}</span>`).join('');
+      keyPoolHtml = `
+        <div class="key-pool">
+          <div class="row" style="justify-content:space-between">
+            <span>🔑 Key 池：<strong>${p.key_count} 个</strong> · <span style="color:var(--ok)">${p.healthy_keys} 正常</span>${p.cooling_keys>0?` / <span style="color:var(--danger)">${p.cooling_keys} 冷却中</span>`:''}</span>
+            ${p.cooling_keys>0?`<button class="sm" onclick="clearProviderCooldown('${esc(p.id)}')">清冷却</button>`:''}
+          </div>
+          <div class="key-tags">${tags}</div>
+        </div>`;
+    }
+    const canMoveUp = isEnabled && idx > 0;
+    const canMoveDown = isEnabled && idx < enabledList.length - 1;
+    return `
+    <div class="pcard ${isTop?'active':''} ${isEnabled?'':'disabled'}">
+      <div class="pcard-head">
+        <div class="pcard-title">
+          <span class="rank-pill ${isTop?'top':(isEnabled?'':'off')}">${isEnabled?('#'+rank):'停用'}</span>
+          <span class="dot ${isTop?'on':''}"></span>
+          ${esc(p.name)}
+        </div>
+        <span class="badge ${isTop?'ok':(isEnabled?'pri':'warn')}">${isTop?'主用首选':(isEnabled?('备选 #'+rank):'已停用')}</span>
+      </div>
+      <div class="model-chips">${modelHtml}</div>
+      ${keyPoolHtml}
+      <div class="pcard-meta">
+        <div>协议：<strong>${p.protocol==='gemini'?'Gemini 原生':'OpenAI 兼容'}</strong> · 地址：${esc(p.base_url)}</div>
+        <div>参考价：$${p.input_price_per_m} / $${p.output_price_per_m} per 1M tok</div>
+        <div id="ping-${esc(p.id)}" style="margin-top:4px"></div>
+      </div>
+      <div class="pcard-actions">
+        ${canMoveUp ? `<button class="sm" title="提高优先级" onclick="moveProvider('${esc(p.id)}',-1)">↑</button>` : ''}
+        ${canMoveDown ? `<button class="sm" title="降低优先级" onclick="moveProvider('${esc(p.id)}',1)">↓</button>` : ''}
+        ${isTop ? '<button class="sm ok" disabled>✓ #1 首选</button>' : `<button class="sm pri" onclick="activateProvider('${esc(p.id)}')">置顶 #1</button>`}
+        <button class="sm" onclick="toggleProviderEnabled('${esc(p.id)}', ${isEnabled?'false':'true'})">${isEnabled?'停用':'启用'}</button>
+        <button class="sm" onclick="testProviderCard('${esc(p.id)}')">⚡ 测速</button>
+        <button class="sm" onclick="openProviderModal(cachedProviders.find(x=>x.id==='${esc(p.id)}'))">编辑</button>
+        <button class="sm" onclick="openProviderModal(cachedProviders.find(x=>x.id==='${esc(p.id)}'), true)">复制</button>
+        <button class="sm danger" onclick="delProvider('${esc(p.id)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function moveProvider(id, delta){
+  const enabledIDs = cachedProviders.filter(x=>x.enabled!==false).map(x=>x.id);
+  const disabledIDs = cachedProviders.filter(x=>x.enabled===false).map(x=>x.id);
+  const i = enabledIDs.indexOf(id);
+  const target = i + delta;
+  if(i < 0 || target < 0 || target >= enabledIDs.length) return;
+  const tmp = enabledIDs[i]; enabledIDs[i] = enabledIDs[target]; enabledIDs[target] = tmp;
+  await api('/admin/api/providers/reorder',{method:'POST',body:JSON.stringify({ordered_ids:[...enabledIDs,...disabledIDs]})});
+  toast('已调整供应商优先级顺序');
+  loadProviders();
+}
+
+async function toggleProviderEnabled(id, enabled){
+  await api('/admin/api/providers/'+encodeURIComponent(id)+'/toggle',{method:'POST',body:JSON.stringify({enabled})});
+  toast(enabled ? '已重新启用该供应商' : '已停用该供应商（路由将跳过）');
+  loadProviders();
+}
+
+async function clearProviderCooldown(id){
+  await api('/admin/api/providers/'+encodeURIComponent(id)+'/clear-cooldown',{method:'POST'});
+  toast('已清除该供应商所有 Key 的冷却状态');
+  loadProviders();
+}
+
+async function saveQuickProxy(){
+  await api('/admin/api/settings',{method:'PUT',body:JSON.stringify({http_proxy_url:$('quickProxyUrl').value.trim()})});
+  toast('出站代理已热保存生效');
+}
+
+async function saveProvider(){
+  try{
+    const proto = $('provProtocol').value;
+    const models = collectModalModels();
+    if(!models.length){ toast('请至少添加一个模型 ID'); return; }
+    const rawKeys = $('provKeys').value.split('\n').map(s=>s.trim()).filter(Boolean);
+    await api('/admin/api/providers',{method:'POST',body:JSON.stringify({
+      id:$('provId').value, name:$('provName').value, protocol:proto,
+      base_url:$('provBaseUrl').value,
+      api_keys:rawKeys, key_mode:$('provKeyMode').value,
+      models:models, default_model:models[0],
+      priority:Number($('provPriority').value||1),
+      input_price_per_m:Number($('provInPrice').value||0), output_price_per_m:Number($('provOutPrice').value||0),
+      supports_audio:$('provAudio').checked, supports_video:(proto==='gemini' && $('provAudio').checked),
+      supports_web_search:$('provSearch').checked, is_active:$('provActive').checked, enabled:$('provEnabled').checked
+    })});
+    closeProviderModal(); toast('供应商配置已保存'); loadProviders();
+  }catch(e){toast(e.message);}
+}
+async function activateProvider(id){await api('/admin/api/providers/'+encodeURIComponent(id)+'/activate',{method:'POST'});toast('已将该供应商置顶为 #1 首选，全家立即生效');loadProviders();}
+async function delProvider(id){if(!confirm('确定删除该供应商配置？'))return; await api('/admin/api/providers/'+encodeURIComponent(id),{method:'DELETE'});toast('已删除');loadProviders();}
+async function testProviderCard(id){
+  const el = $('ping-'+id);
+  if(el) el.innerHTML = '<span class="badge warn">测速中...</span>';
+  try{
+    const r = await api('/admin/api/providers/'+encodeURIComponent(id)+'/test',{method:'POST'});
+    if(r.ok){
+      const extra = r.key_index ? ` · Key #${r.key_index}` : '';
+      if(el) el.innerHTML = `<span class="badge ok">✓ 连通 ${r.latency_ms}ms${extra}</span>`;
+      toast(`✅ 连通成功 (${r.latency_ms}ms${extra})`);
+    } else {
+      const errText = esc(r.error).slice(0,140);
+      toast('❌ 测速失败：' + String(r.error||'').slice(0,120));
+      await loadProviders();
+      const el2 = $('ping-'+id);
+      if(el2) el2.innerHTML = `<span class="badge err">✕ 失败 (${r.latency_ms}ms)</span> <span class="muted">${errText}</span>`;
+    }
+  }catch(e){ if(el) el.innerHTML = `<span class="badge err">✕ ${esc(e.message)}</span>`; }
+}
+
+// --- Settings ---
+async function loadSettings(){
+  const s = await api('/admin/api/settings');
+  $('flagWeather').checked = !!s.tool_weather_enabled;
+  $('flagFX').checked = !!s.tool_fx_rate_enabled;
+  $('flagSearch').checked = !!s.tool_web_search_enabled;
+  $('flag12306').checked = !!s.tool_cn_12306_client_enabled;
+  $('flagCNTransit').checked = !!s.tool_cn_transit_enabled;
+  $('hasTavily').textContent = s.has_tavily_key ? '已配置 ✅' : '未配置';
+  $('hasBrave').textContent = s.has_brave_key ? '已配置 ✅' : '未配置';
+  $('hasAmap').textContent = s.has_amap_web_api_key ? '已配置 ✅' : '未配置';
+  $('setSearxUrl').value = s.search_searxng_url||'';
+  $('setTavilyKey').value=''; $('setBraveKey').value=''; $('setAmapKey').value='';
+  $('setDaySoft').value = s.daily_budget_soft_usd;
+  $('setDayHard').value = s.daily_budget_hard_usd;
+  $('setMonSoft').value = s.monthly_budget_soft_usd;
+  $('setMonHard').value = s.monthly_budget_hard_usd;
+  $('setWindow').value = s.history_window;
+  $('setMaxVid').value = s.max_video_seconds;
+  $('setSysPrompt').value = s.system_prompt||'';
+  $('setVoicePrompt').value = s.voice_call_prompt||'';
+}
+async function saveSettings(){
+  await api('/admin/api/settings',{method:'PUT',body:JSON.stringify({
+    tool_weather_enabled:$('flagWeather').checked,
+    tool_fx_rate_enabled:$('flagFX').checked,
+    tool_web_search_enabled:$('flagSearch').checked,
+    tool_cn_12306_client_enabled:$('flag12306').checked,
+    tool_cn_transit_enabled:$('flagCNTransit').checked,
+    search_tavily_api_key:$('setTavilyKey').value,
+    search_brave_api_key:$('setBraveKey').value,
+    search_searxng_url:$('setSearxUrl').value,
+    amap_web_api_key:$('setAmapKey').value,
+    daily_budget_soft_usd:Number($('setDaySoft').value),
+    daily_budget_hard_usd:Number($('setDayHard').value),
+    monthly_budget_soft_usd:Number($('setMonSoft').value),
+    monthly_budget_hard_usd:Number($('setMonHard').value),
+    history_window:Number($('setWindow').value),
+    max_video_seconds:Number($('setMaxVid').value),
+    system_prompt:$('setSysPrompt').value,
+    voice_call_prompt:$('setVoicePrompt').value
+  })});
+  toast('全部配置已热保存生效'); loadSettings();
+}
+
+// --- Records, Member Profiles, Family, Members, Security ---
+let cachedConvs = [];
+let selectedConvId = '';
+let pendingRecordFilterUser = '';
+
+async function loadRecordsTab(){
+  const u = await api('/admin/api/users');
+  $('recUserFilter').innerHTML = '<option value="">全部成员</option>' + (u.items||[]).map(x=>`<option value="${esc(x.id)}">${esc(x.display_name)}</option>`).join('');
+  if(pendingRecordFilterUser){
+    $('recUserFilter').value = pendingRecordFilterUser;
+    pendingRecordFilterUser = '';
+  }
+  await loadConversations();
+}
+async function loadConversations(){
+  const uid = $('recUserFilter').value, q = $('recKeyword').value;
+  const data = await api(`/admin/api/conversations?user_id=${encodeURIComponent(uid)}&q=${encodeURIComponent(q)}`);
+  cachedConvs = data.items||[];
+  $('convList').innerHTML = cachedConvs.map(c=>`
+    <div class="conv-item ${c.id===selectedConvId?'active':''}" onclick="loadMessages('${esc(c.id)}', this)">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <span style="font-weight:600;flex:1">${esc(c.title)}</span>
+        ${c.user_deleted ? '<span class="badge warn" title="成员已在手机端删除，后端完整留存">前端已删</span>' : ''}
+      </div>
+      <div class="muted" style="margin-top:3px">${esc(c.user_display_name)} · ${c.message_count} 条 · ${esc(c.updated_at).slice(0,16).replace('T',' ')}</div>
+    </div>
+  `).join('') || '<span class="muted">未找到匹配的会话记录</span>';
+}
+async function loadMessages(convId, el){
+  selectedConvId = convId;
+  document.querySelectorAll('.conv-item').forEach(x=>x.classList.remove('active'));
+  if(el) el.classList.add('active');
+  const conv = cachedConvs.find(x=>x.id===convId);
+  const data = await api(`/admin/api/conversations/${encodeURIComponent(convId)}/messages`);
+  const headHtml = conv ? `
+    <div class="row" style="justify-content:space-between;padding-bottom:10px;margin-bottom:12px;border-bottom:1px solid var(--line)">
+      <div>
+        <strong>${esc(conv.title)}</strong>
+        <span class="muted" style="margin-left:8px">${esc(conv.user_display_name)}</span>
+        ${conv.user_deleted ? '<span class="badge warn" style="margin-left:6px">手机端已删 · 后端完整留存</span>' : '<span class="badge ok" style="margin-left:6px">手机端可见</span>'}
+      </div>
+      <div class="row">
+        ${conv.user_deleted ? `<button class="sm pri" onclick="restoreConv('${esc(conv.id)}')">恢复到手机端</button>` : ''}
+        <button class="sm danger" onclick="hardDelConv('${esc(conv.id)}')">彻底清除后端记录</button>
+      </div>
+    </div>` : '';
+  const bodyHtml = (data.items||[]).map(m=>{
+    const tools = m.tool_calls_json && m.tool_calls_json!=='[]' ? `<details style="margin-top:6px"><summary class="muted">工具调用明细</summary><pre class="muted">${esc(m.tool_calls_json)}</pre></details>` : '';
+    const media = m.media_meta_json && m.media_meta_json!=='[]' && m.media_meta_json!=='null' ? `<div class="muted">📎 附件元信息：${esc(m.media_meta_json)}</div>` : '';
+    return `<div class="msg ${esc(m.role)}"><div class="row" style="justify-content:space-between"><strong>${m.role==='user'?'成员提问':'AI 回复'}</strong><span class="muted">${esc(m.model)} ${m.prompt_tokens?`(${m.prompt_tokens}/${m.output_tokens} tok, $${Number(m.cost_usd||0).toFixed(5)})`:''}</span></div>${media}<pre>${esc(m.content)}</pre>${tools}</div>`;
+  }).join('') || '<span class="muted">该会话暂无消息</span>';
+  $('msgList').innerHTML = headHtml + bodyHtml;
+}
+async function restoreConv(id){
+  await api('/admin/api/conversations/'+encodeURIComponent(id)+'/restore',{method:'POST'});
+  toast('已恢复至该成员的手机对话列表');
+  await loadConversations();
+  await loadMessages(id);
+}
+async function hardDelConv(id){
+  if(!confirm('确定要从后端数据库彻底清除该会话及其全部消息吗？此操作不可恢复，也会影响成员习惯总结。')) return;
+  await api('/admin/api/conversations/'+encodeURIComponent(id),{method:'DELETE'});
+  selectedConvId = '';
+  $('msgList').innerHTML = '<span class="muted">该会话已从后端彻底清除</span>';
+  toast('已彻底清除后端记录');
+  loadConversations();
+}
+
+async function loadProfilesTab(){
+  const d = await api('/admin/api/profiles');
+  $('profAutoEnabled').checked = !!d.profile_auto_summary_enabled;
+  $('profInterval').value = d.profile_summary_interval_msgs || 6;
+  const list = d.items||[];
+  if(!list.length){
+    $('profilesGrid').innerHTML = '<div class="card"><span class="muted">暂无家庭成员</span></div>';
+    return;
+  }
+  $('profilesGrid').innerHTML = list.map(p=>{
+    const habits = (p.habits||[]).map(x=>`<span class="badge pri" style="padding:4px 9px">${esc(x)}</span>`).join('') || '<span class="muted">暂未提炼</span>';
+    const prefs = (p.preferences||[]).map(x=>`<span class="badge ok" style="padding:4px 9px">${esc(x)}</span>`).join('') || '<span class="muted">暂未提炼</span>';
+    const topics = (p.recent_topics||[]).map(x=>`<span class="badge warn" style="padding:4px 9px">${esc(x)}</span>`).join('') || '<span class="muted">暂未提炼</span>';
+    const lastSum = p.last_summarized_at ? esc(p.last_summarized_at).slice(0,16).replace('T',' ') : '尚未总结';
+    return `
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div>
+          <strong style="font-size:16px">${esc(p.user_display_name)}</strong>
+          <span class="badge" style="margin-left:6px">${esc(p.user_role)}</span>
+        </div>
+        <span class="muted">归档 ${p.total_conversations} 会话 · ${p.total_user_messages} 条提问</span>
+      </div>
+      <div class="muted" style="margin-bottom:10px">上次 AI 总结：${lastSum}（已覆盖 ${p.message_count_at_summary} 条提问）</div>
+
+      <div class="field">
+        <label>使用习惯</label>
+        <div class="row">${habits}</div>
+      </div>
+      <div class="field">
+        <label>生活 / 交互偏好</label>
+        <div class="row">${prefs}</div>
+      </div>
+      <div class="field">
+        <label>近期关注话题</label>
+        <div class="row">${topics}</div>
+      </div>
+
+      <div class="field">
+        <label>综合情况摘要（AI 自动生成，管理员也可微调）</label>
+        <textarea id="psum-${esc(p.user_id)}" style="min-height:70px" placeholder="点击下方【✨ AI 立即总结】基于后端对话自动生成...">${esc(p.summary)}</textarea>
+      </div>
+      <div class="field">
+        <label>管理员补充备注（长期置顶，不会被 AI 自动总结覆盖）</label>
+        <textarea id="pnote-${esc(p.user_id)}" style="min-height:60px" placeholder="如：饮食忌口、健康注意事项、偏好的回答风格...">${esc(p.manual_notes)}</textarea>
+      </div>
+
+      <div class="switch-row" style="border-bottom:none;padding-top:2px">
+        <span>自动将该成员习惯注入其个人对话</span>
+        <input type="checkbox" id="pinj-${esc(p.user_id)}" ${p.auto_inject?'checked':''} />
+      </div>
+
+      <div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);justify-content:space-between">
+        <button id="psum-btn-${esc(p.user_id)}" class="pri" onclick="summarizeProfile('${esc(p.user_id)}')">✨ AI 立即总结</button>
+        <div class="row">
+          <button onclick="saveProfileManual('${esc(p.user_id)}')">💾 保存备注与设置</button>
+          <button onclick="jumpMemberRecords('${esc(p.user_id)}')">💬 看归档记录</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function saveProfileAutoRule(){
+  await api('/admin/api/settings',{method:'PUT',body:JSON.stringify({
+    profile_auto_summary_enabled:$('profAutoEnabled').checked,
+    profile_summary_interval_msgs:Number($('profInterval').value||6)
+  })});
+  toast('成员画像自动更新规则已保存');
+}
+
+async function summarizeProfile(uid){
+  const btn = $('psum-btn-'+uid);
+  if(btn){ btn.disabled = true; btn.textContent = '✨ 总结分析中...'; }
+  try{
+    await api('/admin/api/profiles/'+encodeURIComponent(uid)+'/summarize',{method:'POST'});
+    toast('✅ 成员习惯与情况总结已更新');
+    await loadProfilesTab();
+  }catch(e){
+    toast('❌ ' + e.message);
+    if(btn){ btn.disabled = false; btn.textContent = '✨ AI 立即总结'; }
+  }
+}
+
+async function saveProfileManual(uid){
+  try{
+    await api('/admin/api/profiles/'+encodeURIComponent(uid),{method:'PUT',body:JSON.stringify({
+      summary:$('psum-'+uid).value,
+      manual_notes:$('pnote-'+uid).value,
+      auto_inject:$('pinj-'+uid).checked
+    })});
+    toast('已保存成员画像备注与开关');
+  }catch(e){ toast(e.message); }
+}
+
+function jumpMemberRecords(uid){
+  pendingRecordFilterUser = uid;
+  switchTab('records');
+}
+
+async function loadFamilyTab(){
+  const [mems, trips] = await Promise.all([api('/admin/api/memories'), api('/admin/api/trips')]);
+  $('memBody').innerHTML = (mems.items||[]).map(m=>`<tr><td><strong>${esc(m.title)}</strong></td><td><span class="badge">${esc(m.category)}</span></td><td>${esc(m.content)}</td><td><button class="sm danger" onclick="delMemory('${esc(m.id)}')">删</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">暂无家庭共享记忆</td></tr>';
+  $('tripBody').innerHTML = (trips.items||[]).map(t=>`<tr><td>${esc(t.trip_date)}</td><td><strong>${esc(t.title)}</strong><div class="muted">${esc(t.origin)} → ${esc(t.destination)} ${esc(t.train_or_flight)}</div></td><td>${esc(t.passenger_note)} ${esc(t.details)}</td><td><button class="sm danger" onclick="delTrip('${esc(t.id)}')">删</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">暂无共享行程</td></tr>';
+}
+async function saveMemory(){
+  await api('/admin/api/memories',{method:'POST',body:JSON.stringify({category:$('memCat').value,region:'ALL',title:$('memTitle').value,content:$('memContent').value})});
+  $('memTitle').value='';$('memContent').value='';toast('共享记忆已保存');loadFamilyTab();
+}
+async function delMemory(id){await api('/admin/api/memories/'+encodeURIComponent(id),{method:'DELETE'});toast('已删除');loadFamilyTab();}
+async function saveTrip(){
+  await api('/admin/api/trips',{method:'POST',body:JSON.stringify({title:$('tripTitle').value,trip_date:$('tripDate').value,origin:$('tripOrigin').value,destination:$('tripDest').value,train_or_flight:$('tripCode').value,details:$('tripNote').value})});
+  $('tripTitle').value='';$('tripNote').value='';toast('共享行程已保存');loadFamilyTab();
+}
+async function delTrip(id){await api('/admin/api/trips/'+encodeURIComponent(id),{method:'DELETE'});toast('已删除');loadFamilyTab();}
+
+async function loadMembersTab(){
+  const [u, d, inv] = await Promise.all([api('/admin/api/users'), api('/admin/api/devices'), api('/admin/api/invites')]);
+  $('userBody').innerHTML = (u.items||[]).map(x=>`<tr><td>${esc(x.display_name)}</td><td><span class="badge">${esc(x.role)}</span></td><td>${x.disabled?'<span class="badge err">已禁用</span>':'<span class="badge ok">正常</span>'}</td><td><button class="sm" onclick="toggleUser('${esc(x.id)}',${!x.disabled})">${x.disabled?'启用':'禁用'}</button></td></tr>`).join('');
+  $('deviceBody').innerHTML = (d.items||[]).map(x=>`<tr><td><strong>${esc(x.device_name)}</strong><div class="muted">${esc(x.id)}</div></td><td>${esc(x.user_display_name)}</td><td class="muted">${esc(x.last_ip)}<br/>${esc(x.last_seen_at).slice(0,16).replace('T',' ')}</td><td>${x.revoked_at?'<span class="badge err">已吊销</span>':`<button class="sm danger" onclick="revokeDev('${esc(x.id)}')">踢出</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">暂无绑定设备</td></tr>';
+  $('inviteBody').innerHTML = (inv.items||[]).map(x=>`<tr><td><code>${esc(x.code)}</code></td><td>${esc(x.display_name_hint)}</td><td>${x.used_by?'<span class="badge">已使用</span>':'<span class="badge ok">待使用</span>'}</td><td class="muted">${esc(x.expires_at).slice(0,16).replace('T',' ')}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">暂无邀请码</td></tr>';
+}
+async function createInvite(){
+  const inv = await api('/admin/api/invites',{method:'POST',body:JSON.stringify({display_name_hint:$('invName').value,role:$('invRole').value,ttl_minutes:Number($('invTtl').value||10)})});
+  const plain = inv.code.replace(/-/g,'');
+  $('newInviteBox').innerHTML = `<div class="card" style="background:#eff6ff;border-color:#93c5fd">新邀请码：<strong style="font-size:18px;letter-spacing:1.5px">${esc(inv.code)}</strong> <span class="muted">（手机直接输 <b>${esc(plain)}</b> 即可，免输横杠）</span> <button class="sm" onclick="navigator.clipboard.writeText('${esc(plain)}');toast('已复制 8 位邀请码')">复制</button></div>`;
+  loadMembersTab();
+}
+async function toggleUser(id, dis){await api('/admin/api/users/'+encodeURIComponent(id)+'/toggle',{method:'POST',body:JSON.stringify({disabled:dis})});toast('已更新成员状态');loadMembersTab();}
+async function revokeDev(id){await api('/admin/api/devices/'+encodeURIComponent(id)+'/revoke',{method:'POST'});toast('设备已秒级吊销');loadMembersTab();}
+
+async function exportBackup(){
+  const res = await fetch('/admin/api/backup/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({passphrase:$('bakPass').value,include_env:$('bakIncEnv').checked})});
+  if(!res.ok){toast('导出失败');return;}
+  const disp = res.headers.get('content-disposition')||'';
+  const m = disp.match(/filename="([^"]+)"/);
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = m ? m[1] : 'familyagent-backup.fabak';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('在线热备份包已开始下载');
+}
+async function changePassword(){
+  try{
+    await api('/admin/api/password',{method:'POST',body:JSON.stringify({old_password:$('oldPwd').value,new_password:$('newPwd').value})});
+    $('oldPwd').value='';$('newPwd').value='';toast('密码修改成功');
+  }catch(e){toast(e.message);}
+}
+async function setupTOTP(){
+  const d = await api('/admin/api/totp/setup',{method:'POST'});
+  $('totpSecretOut').textContent = d.secret;
+  $('totpSetupBox').classList.remove('hidden');
+}
+async function enableTOTP(){
+  try{
+    await api('/admin/api/totp/enable',{method:'POST',body:JSON.stringify({code:$('totpVerifyCode').value})});
+    $('totpSetupBox').classList.add('hidden');
+    $('totpState').textContent='2FA 状态：已开启 ✅';
+    toast('2FA 已启用');
+  }catch(e){toast(e.message);}
+}
+async function disableTOTP(){
+  await api('/admin/api/totp/disable',{method:'POST'});
+  $('totpState').textContent='2FA 状态：未开启';
+  toast('2FA 已关闭');
+}
+
+// --- GitHub Auto / Incremental Update Center ---
+let updPollTimer = null;
+async function loadUpdateTab(force=false){
+  try{
+    const d = await api('/admin/api/update/status' + (force ? '?force=1' : ''));
+    $('updRepo').value = d.repo || 'kbkkb/FamilyAgent';
+    $('updMirror').value = d.mirror_prefix || '';
+    $('updAutoCheck').checked = !!d.auto_check_enabled;
+    $('updCurrentBox').innerHTML = `
+      <div>当前版本：<strong style="font-size:16px">${esc(d.current_server_version)}</strong> <span class="badge">${esc(d.os)}/${esc(d.arch)}</span></div>
+      <div class="muted" style="margin-top:4px">Commit：<code>${esc(d.current_commit)}</code> · 构建时间：${esc(d.current_build_time)}</div>
+      <div class="muted" style="margin-top:4px">回滚备份：${d.has_rollback_backup ? '<span class="badge ok">存在上一版本备份，可随时回滚</span>' : '暂无（首次在线更新后自动生成）'}</div>
+    `;
+    renderUpdateProgress(d.progress);
+    const box = $('updLatestBox');
+    const act = $('updActions');
+    if(d.check_error){
+      box.innerHTML = `<div class="badge warn" style="margin-bottom:8px">检测提示</div><div>${esc(d.check_error)}</div><div class="muted" style="margin-top:6px">提示：推送 <code>git tag v0.2.0 && git push origin v0.2.0</code> 后 GitHub Actions 会自动编译并发布 Release。</div>`;
+      act.innerHTML = d.has_rollback_backup ? `<button class="danger" onclick="rollbackServerUpdate()">↩️ 回滚上一版本</button>` : '';
+      return;
+    }
+    const r = d.release;
+    if(!r){ box.textContent = '暂无发版信息'; act.innerHTML = ''; return; }
+    const srvLine = r.server_asset ? `${esc(r.server_asset.name)} (${(r.server_asset.size/1048576).toFixed(2)} MB${r.server_asset.sha256 ? ' · SHA256 ✅' : ''})` : '未包含当前平台二进制';
+    const appLine = r.app_asset ? `${esc(r.app_asset.name)} (${(r.app_asset.size/1048576).toFixed(2)} MB${r.app_asset.sha256 ? ' · SHA256 ✅' : ''})` : '未包含 Android APK';
+    box.innerHTML = `
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <div>最新版本：<strong style="font-size:17px">${esc(r.latest_tag)}</strong> ${r.server_has_update ? '<span class="badge ok">发现服务端新版本</span>' : '<span class="badge pri">服务端已是最新</span>'}</div>
+        <a href="${esc(r.release_url)}" target="_blank" style="color:var(--pri);font-size:12px">查看 GitHub Release ↗</a>
+      </div>
+      <div class="muted">发布时间：${esc(r.published_at||'')} ${r.etag_hit ? '· ETag 304 零流量命中' : ''}</div>
+      <div style="margin-top:8px;font-size:12px">
+        <div>🖥️ 服务端产物：${srvLine}</div>
+        <div style="margin-top:3px">📱 手机端 APK：${appLine}</div>
+      </div>
+      ${r.release_notes ? `<pre style="margin-top:10px;background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:10px;white-space:pre-wrap;font-size:12px;max-height:180px;overflow-y:auto">${esc(r.release_notes)}</pre>` : ''}
+    `;
+    let btns = '';
+    if(r.server_has_update && r.server_asset){
+      btns += `<button class="pri" onclick="applyServerUpdate('${esc(r.latest_tag)}')">⬆️ 一键增量更新并重启服务端</button>`;
+    }
+    if(r.app_asset){
+      btns += `<button onclick="preloadAppAPK()">📦 预缓存手机端 APK（全家免梯子高速更新）</button>`;
+    }
+    if(d.has_rollback_backup){
+      btns += `<button class="danger" onclick="rollbackServerUpdate()">↩️ 回滚上一版本</button>`;
+    }
+    act.innerHTML = btns;
+  }catch(e){ toast(e.message); }
+}
+
+function renderUpdateProgress(p){
+  const wrap = $('updProgressWrap');
+  if(!p || p.state==='idle'){ wrap.classList.add('hidden'); return; }
+  wrap.classList.remove('hidden');
+  $('updProgMsg').textContent = p.message || p.state;
+  $('updProgPct').textContent = (p.percent||0) + '%';
+  $('updProgBar').style.width = (p.percent||0) + '%';
+}
+
+function startProgressPoll(){
+  stopProgressPoll();
+  updPollTimer = setInterval(async ()=>{
+    try{
+      const d = await api('/admin/api/update/status');
+      renderUpdateProgress(d.progress);
+    }catch{}
+  }, 800);
+}
+function stopProgressPoll(){ if(updPollTimer){ clearInterval(updPollTimer); updPollTimer = null; } }
+
+async function saveUpdateConfig(){
+  try{
+    await api('/admin/api/update/config',{method:'PUT',body:JSON.stringify({
+      repo:$('updRepo').value.trim(),
+      mirror_prefix:$('updMirror').value.trim(),
+      auto_check_enabled:$('updAutoCheck').checked
+    })});
+    toast('更新源配置已保存');
+    loadUpdateTab(true);
+  }catch(e){ toast(e.message); }
+}
+
+async function applyServerUpdate(tag){
+  if(!confirm(`确认将服务端升级至 ${tag} 并自动重启吗？旧版本将保留为 .bak 备份支持一键回滚。`)) return;
+  startProgressPoll();
+  try{
+    const r = await api('/admin/api/update/server/apply',{method:'POST'});
+    stopProgressPoll();
+    toast(r.message || '升级完成，正在等待新版本上线...');
+    waitForServerBack();
+  }catch(e){ stopProgressPoll(); toast('❌ ' + e.message); loadUpdateTab(false); }
+}
+
+async function rollbackServerUpdate(){
+  if(!confirm('确定要回滚到上一版本服务端并重启吗？')) return;
+  try{
+    const r = await api('/admin/api/update/server/rollback',{method:'POST'});
+    toast(r.message || '已回滚，正在等待重启...');
+    waitForServerBack();
+  }catch(e){ toast('❌ ' + e.message); }
+}
+
+async function preloadAppAPK(){
+  startProgressPoll();
+  toast('开始从 GitHub 拉取并校验最新 Android APK（支持断点续传）...');
+  try{
+    const r = await api('/admin/api/update/app/preload',{method:'POST'});
+    stopProgressPoll();
+    toast(`✅ ${r.latest_tag} APK 已缓存至服务器 (${(r.apk_size/1048576).toFixed(2)} MB)，手机端现在可直接免梯子高速更新`);
+    loadUpdateTab(false);
+  }catch(e){ stopProgressPoll(); toast('❌ ' + e.message); }
+}
+
+function waitForServerBack(){
+  let tries = 0;
+  const iv = setInterval(async ()=>{
+    tries++;
+    try{
+      const res = await fetch('/healthz');
+      if(res.ok){
+        clearInterval(iv);
+        toast('✅ 服务端已重启上线，正在刷新界面...');
+        setTimeout(()=>location.reload(), 600);
+      }
+    }catch{}
+    if(tries > 30){ clearInterval(iv); toast('等待超时，请检查服务器进程状态后手动刷新'); }
+  }, 1200);
+}
+
+init();
+</script>
+</body>
+</html>
