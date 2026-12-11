@@ -96,4 +96,13 @@ adb reverse tcp:8080 tcp:8080
 1. **标准单台 Linux 部署**：将 `familyagent-server-linux-amd64`（或 `arm64`）部署至 `/opt/familyagent/familyagent-server`，参考 [deploy/familyagent.service.example](deploy/familyagent.service.example)（内置 `MemoryMax=180M` 硬限额）和 [deploy/Caddyfile.example](deploy/Caddyfile.example)（HTTPS + 可选 mTLS）。
 2. **私密访问管理后台**：管理端口默认仅绑定 `127.0.0.1:8081`，推荐通过 SSH 隧道访问：`ssh -L 18081:127.0.0.1:8081 user@your-server`。
 3. **无痛迁移换机**：在管理台 **🔐 2FA 与一键导出** 导出加密 `.fabak` 迁移包（含全部供应商 Key、记录、成员画像与共享记忆），在新机器执行 `./familyagent-server restore -in xxx.fabak -passphrase ... -target /opt/familyagent` 即可无缝恢复。
-4. **GitHub Actions 自动发版**：推送语义化版本标签（例如 `git tag v0.3.0 && git push origin v0.3.0`），CI 会自动运行测试、交叉编译全平台后端与 Android Release APK、生成 `checksums.txt` 并发布 GitHub Release；已部署的服务端与家庭成员手机即可在后台/App 内一键增量更新。
+4. **GitHub Actions 自动发版（按需打包 APK）**：推送语义化版本标签（例如 `git tag v0.3.2 && git push origin v0.3.2`），CI 会自动运行测试、交叉编译全平台后端、生成 `checksums.txt` 并发布 GitHub Release。**仅当 `android/` 有实质源码或依赖改动时才编译并上传 APK**（纯后端/网页后台发版跳过手机包，避免无效提醒，老版本手机仍会自动回溯追平最近一个含 APK 的版本）；如需强制重打 APK，可在标签说明中包含 `[build-android]` 或在 Actions 手动触发时勾选 `force_android`。
+5. **Android 签名与覆盖安装（重要）**：
+   - **普通自托管用户**：直接下载本仓库官方 Release 的 `familyagent-android-release.apk` 并连接自己的服务器即可。官方 Release 使用固定私钥签名，后续版本可直接原地覆盖更新（注意：官方 Release 包与你本机自编译的 debug 签名包证书不同，首次切换时需先卸载旧包一次再重新配对，聊天记录、共享记忆与画像均保存在服务端不丢失）。
+   - **Fork 自建发版的开发者**：GitHub 不会向 Fork 同步 Secrets。若未配置固定密钥，CI 会打印警告并回退为每次随机的临时 debug 签名（导致无法跨版本覆盖安装）。请先在本机仓库外生成 25 年密钥库并写入 Fork 仓库的 4 个 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）：
+     ```bash
+     keytool -genkeypair -storetype PKCS12 -keystore familyagent-release.jks -alias familyagent -keyalg RSA -keysize 2048 -validity 9125
+     # 导出 Base64（macOS/Linux 用 base64 -w 0 或 base64 -i；Windows PowerShell 用：）
+     # [Convert]::ToBase64String([IO.File]::ReadAllBytes('familyagent-release.jks')) | Set-Clipboard
+     ```
+     切勿将 `.jks` 文件或口令提交到公开仓库，并在本机妥善留存一份备份。

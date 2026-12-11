@@ -287,7 +287,11 @@ func (s *Server) handleAppUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	hasAppUpdate := info.AppAsset != nil && version.CompareSemver(info.LatestTag, curVer) > 0
+	appLatestTag := strings.TrimSpace(info.AppLatestTag)
+	if appLatestTag == "" {
+		appLatestTag = info.LatestTag
+	}
+	hasAppUpdate := info.AppAsset != nil && version.CompareSemver(appLatestTag, curVer) > 0
 	var apkSize int64
 	var apkSHA string
 	if info.AppAsset != nil {
@@ -297,7 +301,7 @@ func (s *Server) handleAppUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_update":      hasAppUpdate,
 		"current_version": curVer,
-		"latest_version":  info.LatestTag,
+		"latest_version":  appLatestTag,
 		"published_at":    info.PublishedAt,
 		"release_notes":   info.ReleaseNotes,
 		"release_url":     info.ReleaseURL,

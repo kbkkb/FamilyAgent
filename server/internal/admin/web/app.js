@@ -1590,7 +1590,8 @@ async function loadUpdateTab(force = false) {
     const r = d.release;
     if (!r) { box.textContent = '暂无发版信息'; act.innerHTML = ''; return; }
     const srvLine = r.server_asset ? `${esc(r.server_asset.name)} (${(r.server_asset.size / 1048576).toFixed(2)} MB)` : '无当前平台二进制';
-    const appLine = r.app_asset ? `${esc(r.app_asset.name)} (${(r.app_asset.size / 1048576).toFixed(2)} MB)` : '无 Android APK';
+    const appTagNote = r.app_latest_tag && r.app_latest_tag !== r.latest_tag ? `沿用 ${esc(r.app_latest_tag)} · ` : '';
+    const appLine = r.app_asset ? `${esc(r.app_asset.name)} (${appTagNote}${(r.app_asset.size / 1048576).toFixed(2)} MB)` : '本版无 Android APK 更新';
     box.innerHTML = `
       <div class="between">
         <div class="row"><strong style="font-size:17px" class="num">${esc(r.latest_tag)}</strong>${r.server_has_update ? '<span class="badge ok">有可用更新</span>' : '<span class="badge accent">已是最新</span>'}</div>

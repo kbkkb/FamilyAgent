@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v0.2.0)'
+        description: 'Release version tag (e.g. v0.3.2)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.3.2'
+      force_android:
+        description: 'Force rebuilding Android Release APK even if android/ is unchanged'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve version tag
         id: ver
@@ -30,13 +37,51 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           CLEAN="${TAG#v}"
-          # Compute monotonic numeric versionCode from major.minor.patch (e.g. 0.2.1 -> 201)
+          # Compute monotonic numeric versionCode from major.minor.patch (e.g. 0.3.2 -> 302)
           IFS='.' read -r MAJ MIN PAT <<< "${CLEAN%%-*}"
           VCODE=$(( 10#${MAJ:-0} * 10000 + 10#${MIN:-0} * 100 + 10#${PAT:-0} ))
           if [ "$VCODE" -lt 1 ]; then VCODE=1; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "clean=$CLEAN" >> "$GITHUB_OUTPUT"
           echo "vcode=$VCODE" >> "$GITHUB_OUTPUT"
+
+      - name: Detect Android changes
+        id: changes
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          FORCE="${{ github.event.inputs.force_android }}"
+          TAG_MSG="$(git tag -l --format='%(contents)' "$TAG" 2>/dev/null || true)"
+          COMMIT_MSG="$(git log -1 --pretty=%B "$GITHUB_SHA" 2>/dev/null || true)"
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+
+          BUILD_ANDROID="false"
+          REASON="android/ unchanged since ${PREV_TAG}"
+          if [ "$FORCE" = "true" ] || echo "$TAG_MSG $COMMIT_MSG" | grep -q '\[build-android\]'; then
+            BUILD_ANDROID="true"
+            REASON="forced via workflow_dispatch or [build-android] marker"
+          elif [ -z "$PREV_TAG" ]; then
+            BUILD_ANDROID="true"
+            REASON="initial release tag"
+          else
+            CHANGED="$(git diff --name-only "$PREV_TAG" "$GITHUB_SHA" -- android/ || true)"
+            if [ -n "$CHANGED" ]; then
+              NON_GRADLE="$(echo "$CHANGED" | grep -vx 'android/app/build.gradle.kts' || true)"
+              if [ -n "$NON_GRADLE" ]; then
+                BUILD_ANDROID="true"
+                REASON="android source files changed since ${PREV_TAG}"
+              else
+                # Ignore edits that only update default versionCode/versionName fallback constants
+                REAL_DIFF="$(git diff -U0 "$PREV_TAG" "$GITHUB_SHA" -- android/app/build.gradle.kts | grep -E '^[+-]' | grep -Ev '^(\+\+\+|---)' | grep -Ev '^[+-][[:space:]]*(versionCode|versionName)[[:space:]]*=' || true)"
+                if [ -n "$REAL_DIFF" ]; then
+                  BUILD_ANDROID="true"
+                  REASON="android/app/build.gradle.kts changed beyond version fallback"
+                fi
+              fi
+            fi
+          fi
+          echo "build_android=$BUILD_ANDROID" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          echo "Android build=${BUILD_ANDROID} (${REASON})"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -60,12 +105,14 @@ jobs:
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -ldflags="$LDFLAGS" -o ../release-dist/familyagent-server-linux-arm64 ./cmd/server
 
       - name: Setup JDK 17 for Android
+        if: steps.changes.outputs.build_android == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Android SDK (preinstalled on ubuntu-latest)
+        if: steps.changes.outputs.build_android == 'true'
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -76,21 +123,32 @@ jobs:
           fi
 
       - name: Decode optional Android release keystore
+        id: sign
+        if: steps.changes.outputs.build_android == 'true'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n[:space:]' | base64 -d > "${RUNNER_TEMP}/release.jks"
             echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/release.jks" >> "$GITHUB_ENV"
+            echo "signed_release=true" >> "$GITHUB_OUTPUT"
+            echo "Using configured release keystore for deterministic Android APK signing."
+          else
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured. Falling back to an ephemeral debug keystore — APKs from different runs cannot overwrite-install each other. See README.md to configure release signing."
           fi
 
       - name: Build Android Release APK
+        if: steps.changes.outputs.build_android == 'true'
         working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          export ANDROID_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD%$'\r'}"
+          export ANDROID_KEY_ALIAS="${ANDROID_KEY_ALIAS%$'\r'}"
+          export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD%$'\r'}"
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
           ./gradlew assembleRelease \
@@ -99,19 +157,27 @@ jobs:
             --no-daemon
           cp app/build/outputs/apk/release/app-release.apk ../release-dist/familyagent-android-release.apk
 
-      - name: Generate SHA-256 checksums.txt
-        working-directory: release-dist
-        run: sha256sum familyagent-server-* familyagent-android-release.apk > checksums.txt
+      - name: Generate SHA-256 checksums.txt & release note header
+        run: |
+          cd release-dist
+          FILES=(familyagent-server-*)
+          if [ -f familyagent-android-release.apk ]; then
+            FILES+=(familyagent-android-release.apk)
+          fi
+          sha256sum "${FILES[@]}" > checksums.txt
+          cd ..
+          : > release-body.md
+          if [ "${{ steps.changes.outputs.build_android }}" != "true" ]; then
+            echo "> ℹ️ 本版本 Android 客户端无实质改动，未重新打包 APK（手机端无需重复更新）。" >> release-body.md
+          elif [ "${{ steps.sign.outputs.signed_release }}" != "true" ]; then
+            echo "> ⚠️ 本次构建未配置 \`ANDROID_KEYSTORE_BASE64\`，已回退为临时随机 debug 签名，无法直接覆盖安装旧版本；Fork 自建发版请参考 README 配置固定签名密钥。" >> release-body.md
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: FamilyAgent ${{ steps.ver.outputs.tag }}
+          body_path: release-body.md
           generate_release_notes: true
-          files: |
-            release-dist/familyagent-server-windows-amd64.exe
-            release-dist/familyagent-server-linux-amd64
-            release-dist/familyagent-server-linux-arm64
-            release-dist/familyagent-android-release.apk
-            release-dist/checksums.txt
+          files: release-dist/*

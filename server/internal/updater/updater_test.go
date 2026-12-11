@@ -330,3 +330,74 @@ func TestLivePublicGitHubReleaseEndToEnd(t *testing.T) {
 	}
 	t.Logf("Live Rollback OK!")
 }
+
+func TestServerOnlyReleaseFallsBackToPreviousAppAPK(t *testing.T) {
+	srvName := expectedServerAssetName(runtime.GOOS, runtime.GOARCH)
+	var baseURL string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/demo/app/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.3.3",
+				"html_url": baseURL + "/demo/app/releases/tag/v0.3.3",
+				"assets": []any{
+					map[string]any{"name": srvName, "size": 1024, "browser_download_url": baseURL + "/dl/v0.3.3/" + srvName},
+					map[string]any{"name": "checksums.txt", "size": 90, "browser_download_url": baseURL + "/dl/v0.3.3/checksums.txt"},
+				},
+			})
+		case r.URL.Path == "/repos/demo/app/releases":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"tag_name": "v0.3.3", "assets": []any{}},
+				map[string]any{
+					"tag_name": "v0.3.2",
+					"assets": []any{
+						map[string]any{"name": "familyagent-android-release.apk", "size": 2048, "browser_download_url": baseURL + "/dl/v0.3.2/familyagent-android-release.apk"},
+						map[string]any{"name": "checksums.txt", "size": 90, "browser_download_url": baseURL + "/dl/v0.3.2/checksums.txt"},
+					},
+				},
+			})
+		case r.URL.Path == "/demo/app/releases/latest":
+			w.Header().Set("Location", baseURL+"/demo/app/releases/tag/v0.3.3")
+			w.WriteHeader(http.StatusFound)
+		case r.URL.Path == "/dl/v0.3.3/checksums.txt" || r.URL.Path == "/demo/app/releases/download/v0.3.3/checksums.txt":
+			_, _ = w.Write([]byte(strings.Repeat("a", 64) + "  " + srvName + "\n"))
+		case r.URL.Path == "/dl/v0.3.2/checksums.txt":
+			_, _ = w.Write([]byte(strings.Repeat("b", 64) + "  familyagent-android-release.apk\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	baseURL = ts.URL
+
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_ = store.SetSetting(context.Background(), SettingGitHubRepo, "demo/app")
+
+	mgr := NewManager(store, t.TempDir())
+	mgr.apiBaseURL = ts.URL
+	mgr.webBaseURL = ts.URL
+
+	info, err := mgr.CheckLatest(context.Background(), true)
+	if err != nil {
+		t.Fatalf("CheckLatest failed: %v", err)
+	}
+	if info.LatestTag != "v0.3.3" {
+		t.Fatalf("expected LatestTag v0.3.3, got %s", info.LatestTag)
+	}
+	wantSHA := strings.Repeat("b", 64)
+	if info.AppLatestTag != "v0.3.2" || info.AppAsset == nil || info.AppAsset.SHA256 != wantSHA {
+		t.Fatalf("expected fallback AppLatestTag v0.3.2 with sha %s, got tag=%s asset=%+v", wantSHA, info.AppLatestTag, info.AppAsset)
+	}
+
+	fb, err := mgr.checkLatestViaWebRedirect(context.Background(), "demo/app", "", true)
+	if err != nil {
+		t.Fatalf("web redirect fallback failed: %v", err)
+	}
+	if fb.AppAsset != nil {
+		t.Fatalf("expected nil AppAsset when server-only checksums.txt omits APK, got %+v", fb.AppAsset)
+	}
+}

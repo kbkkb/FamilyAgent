@@ -46,6 +46,7 @@ type ReleaseInfo struct {
 	MirrorPrefix         string            `json:"mirror_prefix"`
 	AutoCheckEnabled     bool              `json:"auto_check_enabled"`
 	LatestTag            string            `json:"latest_tag"`
+	AppLatestTag         string            `json:"app_latest_tag,omitempty"`
 	PublishedAt          string            `json:"published_at"`
 	ReleaseURL           string            `json:"release_url"`
 	ReleaseNotes         string            `json:"release_notes"`
@@ -337,6 +338,9 @@ func (m *Manager) CheckLatest(ctx context.Context, force bool) (*ReleaseInfo, er
 		}
 	}
 
+	if info.AppAsset != nil {
+		info.AppLatestTag = info.LatestTag
+	}
 	if checksumURL != "" {
 		if sums, err := m.fetchChecksums(ctx, m.applyMirror(checksumURL, mirror)); err == nil {
 			info.Checksums = sums
@@ -346,6 +350,15 @@ func (m *Manager) CheckLatest(ctx context.Context, force bool) (*ReleaseInfo, er
 			if info.AppAsset != nil {
 				info.AppAsset.SHA256 = sums[info.AppAsset.Name]
 			}
+		}
+	}
+	// If the latest release is server-only (no APK attached because android/ was unchanged),
+	// locate the most recent earlier release that shipped an APK so up-to-date phones aren't prompted
+	// while older phones can still catch up cleanly.
+	if info.AppAsset == nil {
+		if appTag, appAsset := m.findLatestAppAsset(ctx, repo, mirror); appAsset != nil {
+			info.AppLatestTag = appTag
+			info.AppAsset = appAsset
 		}
 	}
 
@@ -417,7 +430,15 @@ func (m *Manager) checkLatestViaWebRedirect(ctx context.Context, repo, mirror st
 	if sums, err := m.fetchChecksums(ctx, m.applyMirror(dlBase+"/checksums.txt", mirror)); err == nil {
 		info.Checksums = sums
 		info.ServerAsset.SHA256 = sums[srvName]
-		info.AppAsset.SHA256 = sums[appName]
+		if appSum := strings.TrimSpace(sums[appName]); appSum != "" {
+			info.AppAsset.SHA256 = appSum
+			info.AppLatestTag = tag
+		} else {
+			// Server-only release omitted APK from checksums.txt
+			info.AppAsset = nil
+		}
+	} else {
+		info.AppLatestTag = tag
 	}
 
 	m.mu.Lock()
@@ -770,11 +791,70 @@ func (m *Manager) EnsureAppAPK(ctx context.Context) (apkPath string, info *Relea
 	if info.AppAsset == nil {
 		return "", info, fmt.Errorf("最新发版 %s 中未包含 Android Release APK", info.LatestTag)
 	}
-	apkPath, err = m.downloadAssetIncremental(ctx, info.LatestTag, info.AppAsset, info.MirrorPrefix)
+	appTag := strings.TrimSpace(info.AppLatestTag)
+	if appTag == "" {
+		appTag = info.LatestTag
+	}
+	apkPath, err = m.downloadAssetIncremental(ctx, appTag, info.AppAsset, info.MirrorPrefix)
 	if err != nil {
 		return "", info, err
 	}
 	return apkPath, info, nil
+}
+
+func (m *Manager) findLatestAppAsset(ctx context.Context, repo, mirror string) (string, *AssetInfo) {
+	listURL := fmt.Sprintf("%s/repos/%s/releases?per_page=12", strings.TrimRight(m.apiBaseURL, "/"), repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
+	if err != nil {
+		return "", nil
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "FamilyAgent/"+version.Version)
+	resp, err := m.httpClient(ctx, 15*time.Second).Do(req)
+	if err != nil {
+		return "", nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil
+	}
+	var rels []struct {
+		TagName    string `json:"tag_name"`
+		Draft      bool   `json:"draft"`
+		Prerelease bool   `json:"prerelease"`
+		Assets     []struct {
+			Name               string `json:"name"`
+			Size               int64  `json:"size"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rels); err != nil {
+		return "", nil
+	}
+	for _, rel := range rels {
+		if rel.Draft || rel.Prerelease {
+			continue
+		}
+		var apk *AssetInfo
+		var sumURL string
+		for _, a := range rel.Assets {
+			switch a.Name {
+			case "familyagent-android-release.apk":
+				apk = &AssetInfo{Name: a.Name, Size: a.Size, DownloadURL: a.BrowserDownloadURL}
+			case "checksums.txt":
+				sumURL = a.BrowserDownloadURL
+			}
+		}
+		if apk != nil {
+			if sumURL != "" {
+				if sums, err := m.fetchChecksums(ctx, m.applyMirror(sumURL, mirror)); err == nil {
+					apk.SHA256 = sums[apk.Name]
+				}
+			}
+			return strings.TrimSpace(rel.TagName), apk
+		}
+	}
+	return "", nil
 }
 
 // StartAutoCheckLoop periodically warms the GitHub Release ETag cache (zero quota waste on 304).
