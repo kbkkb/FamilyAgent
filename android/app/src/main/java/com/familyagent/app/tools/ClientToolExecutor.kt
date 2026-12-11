@@ -9,6 +9,8 @@ import android.location.Geocoder
 import android.location.LocationManager
 import android.net.Uri
 import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.familyagent.app.data.ClientToolCall
 import kotlinx.coroutines.Dispatchers
@@ -20,8 +22,17 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+data class DeviceCoordinates(
+    val lat: Double,
+    val lng: Double,
+    val city: String
+)
 
 class ClientToolExecutor(private val context: Context) {
 
@@ -41,7 +52,11 @@ class ClientToolExecutor(private val context: Context) {
                 val res = when (call.name) {
                     "client_query_12306" -> query12306(call.args)
                     "client_set_alarm" -> setLocalAlarm(call.args)
-                    "client_open_map", "client_open_app" -> openMapOrApp(call.args)
+                    "client_set_timer" -> setLocalTimer(call.args)
+                    "client_add_calendar_event" -> addCalendarEvent(call.args)
+                    "client_dial_or_sms" -> dialOrSms(call.args)
+                    "client_open_map" -> openMapOrApp(call.args)
+                    "client_open_app" -> openInstalledApp(call.args)
                     else -> JSONObject().put("error", "不支持的端侧工具: ${call.name}")
                 }
                 item.put("result", res)
@@ -217,6 +232,162 @@ class ClientToolExecutor(private val context: Context) {
             .put("message", msg)
     }
 
+    private suspend fun setLocalTimer(args: JSONObject): JSONObject = withContext(Dispatchers.Main) {
+        val seconds = args.optInt("seconds", 60).coerceIn(5, 86400)
+        val msg = args.optString("message", "FamilyAgent 倒计时")
+
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            putExtra(AlarmClock.EXTRA_MESSAGE, msg)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+            JSONObject()
+                .put("ok", true)
+                .put("seconds", seconds)
+                .put("message", msg)
+        } catch (e: Exception) {
+            JSONObject().put("error", "系统时钟不支持直接拉起倒计时：${e.message}")
+        }
+    }
+
+    private suspend fun addCalendarEvent(args: JSONObject): JSONObject = withContext(Dispatchers.Main) {
+        val title = args.optString("title").trim().ifBlank { "家庭日程提醒" }
+        val startStr = args.optString("start_time").trim()
+        val durationMin = args.optInt("duration_minutes", 60).coerceIn(5, 1440)
+        val location = args.optString("location").trim()
+        val desc = args.optString("description").trim()
+
+        val beginMillis = parseCalendarTimeMillis(startStr)
+            ?: (System.currentTimeMillis() + 3600_000L)
+        val endMillis = beginMillis + durationMin * 60_000L
+
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, title)
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, beginMillis)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+            if (location.isNotBlank()) putExtra(CalendarContract.Events.EVENT_LOCATION, location)
+            if (desc.isNotBlank()) putExtra(CalendarContract.Events.DESCRIPTION, desc)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+            JSONObject()
+                .put("ok", true)
+                .put("title", title)
+                .put("start_time", startStr)
+                .put("note", "已打开系统日历预填页，请点击保存确认")
+        } catch (e: Exception) {
+            JSONObject().put("error", "未找到系统日历应用：${e.message}")
+        }
+    }
+
+    private fun parseCalendarTimeMillis(raw: String): Long? {
+        if (raw.isBlank()) return null
+        val cleaned = raw.trim().replace("T", " ").replace("/", "-")
+        val patterns = listOf(
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm",
+            "yyyy-M-d H:mm"
+        )
+        for (p in patterns) {
+            try {
+                val ldt = LocalDateTime.parse(cleaned, DateTimeFormatter.ofPattern(p))
+                return ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private suspend fun dialOrSms(args: JSONObject): JSONObject = withContext(Dispatchers.Main) {
+        val action = args.optString("action", "dial").lowercase().trim()
+        val phone = args.optString("phone_number").trim()
+        val body = args.optString("body").trim()
+        if (phone.isBlank()) {
+            return@withContext JSONObject().put("error", "缺少电话号码")
+        }
+        val intent = if (action == "sms") {
+            Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
+                if (body.isNotBlank()) putExtra("sms_body", body)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            context.startActivity(intent)
+            JSONObject()
+                .put("ok", true)
+                .put("action", action)
+                .put("phone_number", phone)
+                .put("note", if (action == "sms") "已打开短信草稿，请确认后发送" else "已打开拨号盘，请点击拨打")
+        } catch (e: Exception) {
+            JSONObject().put("error", "无法打开手机通信应用：${e.message}")
+        }
+    }
+
+    private suspend fun openInstalledApp(args: JSONObject): JSONObject = withContext(Dispatchers.Main) {
+        val rawName = args.optString("app_name").trim()
+        val low = rawName.lowercase()
+        if (low.isBlank()) {
+            return@withContext JSONObject().put("error", "未指定应用名称")
+        }
+
+        // System utility intents first
+        val systemIntent: Intent? = when {
+            low.contains("设置") || low == "settings" -> Intent(Settings.ACTION_SETTINGS)
+            low.contains("日历") || low == "calendar" -> Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR)
+            low.contains("闹钟") || low.contains("时钟") || low == "clock" -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
+            else -> null
+        }
+        if (systemIntent != null) {
+            systemIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return@withContext try {
+                context.startActivity(systemIntent)
+                JSONObject().put("ok", true).put("opened", rawName)
+            } catch (e: Exception) {
+                JSONObject().put("error", "无法打开系统应用 $rawName：${e.message}")
+            }
+        }
+
+        val pkgMap = listOf(
+            listOf("微信", "wechat") to "com.tencent.mm",
+            listOf("支付宝", "alipay") to "com.eg.android.AlipayGphone",
+            listOf("美团", "meituan") to "com.sankuai.meituan",
+            listOf("淘宝", "taobao") to "com.taobao.taobao",
+            listOf("京东", "jd") to "com.jingdong.app.mall",
+            listOf("滴滴", "didi") to "com.sdu.didi.psnger",
+            listOf("高德", "amap") to "com.autonavi.minimap",
+            listOf("百度地图", "baidu") to "com.baidu.BaiduMap",
+            listOf("12306", "铁路") to "com.MobileTicket",
+            listOf("抖音", "douyin") to "com.ss.android.ugc.aweme",
+            listOf("b站", "bilibili", "哔哩") to "tv.danmaku.bili",
+            listOf("携程", "ctrip") to "ctrip.android.view",
+            listOf("小红书", "xiaohongshu") to "com.xingin.xhs",
+            listOf("qq") to "com.tencent.mobileqq",
+            listOf("google maps", "谷歌地图") to "com.google.android.apps.maps",
+            listOf("youtube") to "com.google.android.youtube"
+        )
+        val matchedPkg = pkgMap.firstOrNull { (keys, _) -> keys.any { low.contains(it) } }?.second
+            ?: return@withContext JSONObject().put("error", "暂未收录「$rawName」的应用映射，请手动从桌面打开")
+
+        val launch = context.packageManager.getLaunchIntentForPackage(matchedPkg)
+            ?: return@withContext JSONObject().put("error", "手机未安装「$rawName」($matchedPkg)")
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(launch)
+            JSONObject().put("ok", true).put("opened", rawName).put("package", matchedPkg)
+        } catch (e: Exception) {
+            JSONObject().put("error", "启动「$rawName」失败：${e.message}")
+        }
+    }
+
     private suspend fun openMapOrApp(args: JSONObject): JSONObject = withContext(Dispatchers.Main) {
         val app = args.optString("app", "auto").lowercase().trim()
         val dest = args.optString("destination").trim()
@@ -252,6 +423,39 @@ class ClientToolExecutor(private val context: Context) {
             context.startActivity(fallback)
         }
         JSONObject().put("opened", app).put("destination", dest)
+    }
+
+    /**
+     * Returns best available device coordinates (fine GPS preferred, coarse network fallback) and city name.
+     */
+    @SuppressLint("MissingPermission")
+    fun detectDeviceCoordinates(): DeviceCoordinates? {
+        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val providers = buildList {
+                if (hasFine) add(LocationManager.GPS_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+                add(LocationManager.PASSIVE_PROVIDER)
+            }
+            val bestLoc = providers
+                .mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }
+                .maxByOrNull { it.time } ?: return null
+
+            @Suppress("DEPRECATION")
+            val addr = runCatching {
+                Geocoder(context, Locale.SIMPLIFIED_CHINESE).getFromLocation(bestLoc.latitude, bestLoc.longitude, 1)?.firstOrNull()
+            }.getOrNull()
+            val city = addr?.locality?.takeIf { it.isNotBlank() }
+                ?: addr?.adminArea?.takeIf { it.isNotBlank() }
+                ?: ""
+            DeviceCoordinates(lat = bestLoc.latitude, lng = bestLoc.longitude, city = city)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

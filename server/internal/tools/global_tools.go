@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -482,12 +484,26 @@ func (r *Registry) runCNTransitRoute(ctx context.Context, _ ExecContext, args ma
 		return map[string]any{"configured": false, "message": "未配置高德地图 Key，请在管理后台配置或改用通用联网搜索"}, nil
 	}
 	city := strArg(args, "city", "")
+	destCity := strArg(args, "destination_city", city)
 	origin := strArg(args, "origin", "")
 	dest := strArg(args, "destination", "")
 
-	geocode := func(addr string) (string, error) {
+	resolveLoc := func(addr, targetCity string) (string, error) {
+		// 1. Prefer POI text search (far more accurate for everyday landmarks, hospitals, malls, stations)
+		poiURL := fmt.Sprintf("https://restapi.amap.com/v3/place/text?key=%s&keywords=%s&city=%s&citylimit=true&offset=1",
+			url.QueryEscape(amapKey), url.QueryEscape(addr), url.QueryEscape(targetCity))
+		var poiResp struct {
+			Status string `json:"status"`
+			POIs   []struct {
+				Location string `json:"location"`
+			} `json:"pois"`
+		}
+		if err := r.getJSON(ctx, poiURL, &poiResp); err == nil && poiResp.Status == "1" && len(poiResp.POIs) > 0 && poiResp.POIs[0].Location != "" {
+			return poiResp.POIs[0].Location, nil
+		}
+		// 2. Fallback to structured geocode
 		u := fmt.Sprintf("https://restapi.amap.com/v3/geocode/geo?key=%s&address=%s&city=%s",
-			url.QueryEscape(amapKey), url.QueryEscape(addr), url.QueryEscape(city))
+			url.QueryEscape(amapKey), url.QueryEscape(addr), url.QueryEscape(targetCity))
 		var resp struct {
 			Status   string `json:"status"`
 			Geocodes []struct {
@@ -498,22 +514,22 @@ func (r *Registry) runCNTransitRoute(ctx context.Context, _ ExecContext, args ma
 			return "", err
 		}
 		if resp.Status != "1" || len(resp.Geocodes) == 0 {
-			return "", fmt.Errorf("未找到地址: %s", addr)
+			return "", fmt.Errorf("未找到地址或地标: %s", addr)
 		}
 		return resp.Geocodes[0].Location, nil
 	}
 
-	origLoc, err := geocode(origin)
+	origLoc, err := resolveLoc(origin, city)
 	if err != nil {
 		return nil, err
 	}
-	destLoc, err := geocode(dest)
+	destLoc, err := resolveLoc(dest, destCity)
 	if err != nil {
 		return nil, err
 	}
 
-	u := fmt.Sprintf("https://restapi.amap.com/v3/direction/transit/integrated?key=%s&origin=%s&destination=%s&city=%s&strategy=0",
-		url.QueryEscape(amapKey), url.QueryEscape(origLoc), url.QueryEscape(destLoc), url.QueryEscape(city))
+	u := fmt.Sprintf("https://restapi.amap.com/v3/direction/transit/integrated?key=%s&origin=%s&destination=%s&city=%s&cityd=%s&strategy=0",
+		url.QueryEscape(amapKey), url.QueryEscape(origLoc), url.QueryEscape(destLoc), url.QueryEscape(city), url.QueryEscape(destCity))
 	var dir struct {
 		Status string `json:"status"`
 		Route  struct {
@@ -581,4 +597,216 @@ func (r *Registry) runSaveFamilyTrip(ctx context.Context, ec ExecContext, args m
 		return nil, err
 	}
 	return map[string]any{"saved": true, "trip_id": t.ID, "title": t.Title, "trip_date": t.TripDate}, nil
+}
+
+// --- 6. Safe Webpage Reader (SSRF-protected URL content extractor) ---
+
+var (
+	noiseTagRe  = regexp.MustCompile(`(?is)<(script|style|noscript|svg|nav|footer|header|iframe)[^>]*>.*?</\s*(script|style|noscript|svg|nav|footer|header|iframe)\s*>`)
+	titleTagRe  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	blockBreakRe = regexp.MustCompile(`(?i)</?(p|div|br|li|h[1-6]|tr|section|article)[^>]*>`)
+	multiSpaceRe = regexp.MustCompile(`[ \t\r]+`)
+	multiLineRe  = regexp.MustCompile(`\n{3,}`)
+)
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func validatePublicURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("无效链接: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("仅支持 http/https 网页链接")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
+		return nil, fmt.Errorf("出于安全限制禁止访问本机或内网地址")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedIP(ip) {
+			return nil, fmt.Errorf("出于安全限制禁止访问私网/保留 IP")
+		}
+		return u, nil
+	}
+	ips, err := net.LookupIP(host)
+	if err == nil {
+		for _, ip := range ips {
+			if isBlockedIP(ip) {
+				return nil, fmt.Errorf("目标域名解析到内网地址，已拦截")
+			}
+		}
+	}
+	return u, nil
+}
+
+func (r *Registry) runFetchWebpage(ctx context.Context, _ ExecContext, args map[string]any) (any, error) {
+	rawURL := strings.TrimSpace(strArg(args, "url", ""))
+	if rawURL == "" {
+		return nil, fmt.Errorf("url is required")
+	}
+	u, err := validatePublicURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+	baseCli := r.clientFor(fetchCtx)
+	cli := *baseCli
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("网页重定向次数过多")
+		}
+		if _, err := validatePublicURL(req.URL.String()); err != nil {
+			return err
+		}
+		return nil
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("读取网页失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("网页返回 HTTP %d", resp.StatusCode)
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1536*1024))
+	if err != nil {
+		return nil, err
+	}
+	bodyStr := string(rawBytes)
+	title := ""
+	if m := titleTagRe.FindStringSubmatch(bodyStr); len(m) >= 2 {
+		title = strings.TrimSpace(html.UnescapeString(htmlTagRe.ReplaceAllString(m[1], "")))
+	}
+
+	cleaned := noiseTagRe.ReplaceAllString(bodyStr, "\n")
+	cleaned = blockBreakRe.ReplaceAllString(cleaned, "\n")
+	cleaned = htmlTagRe.ReplaceAllString(cleaned, " ")
+	cleaned = html.UnescapeString(cleaned)
+	cleaned = multiSpaceRe.ReplaceAllString(cleaned, " ")
+	lines := strings.Split(cleaned, "\n")
+	var kept []string
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln != "" {
+			kept = append(kept, ln)
+		}
+	}
+	text := multiLineRe.ReplaceAllString(strings.Join(kept, "\n"), "\n\n")
+	runes := []rune(text)
+	truncated := false
+	if len(runes) > 6500 {
+		text = string(runes[:6500]) + "\n…（后续正文已截断）"
+		truncated = true
+	}
+	return map[string]any{
+		"url":       u.String(),
+		"title":     title,
+		"content":   text,
+		"truncated": truncated,
+	}, nil
+}
+
+// --- 7. Auto-Save Shared Family Memory (deduped by title) ---
+
+func (r *Registry) runSaveSharedMemory(ctx context.Context, ec ExecContext, args map[string]any) (any, error) {
+	title := strings.TrimSpace(strArg(args, "title", ""))
+	content := strings.TrimSpace(strArg(args, "content", ""))
+	cat := strings.TrimSpace(strArg(args, "category", "note"))
+	if title == "" || content == "" {
+		return nil, fmt.Errorf("title and content are required")
+	}
+	if cat != "place" && cat != "preference" && cat != "note" {
+		cat = "note"
+	}
+
+	// Deduplicate by matching title within the same family
+	var existingID string
+	if mems, err := r.store.ListSharedMemories(ctx, ec.FamilyID); err == nil {
+		for _, m := range mems {
+			if strings.EqualFold(strings.TrimSpace(m.Title), title) {
+				existingID = m.ID
+				break
+			}
+		}
+	}
+	mem := &db.SharedMemory{
+		ID:        existingID,
+		FamilyID:  ec.FamilyID,
+		Category:  cat,
+		Title:     title,
+		Region:    "ALL",
+		Content:   content,
+		UpdatedBy: ec.UserID,
+	}
+	if err := r.store.UpsertSharedMemory(ctx, mem); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"saved":     true,
+		"memory_id": mem.ID,
+		"category":  mem.Category,
+		"title":     mem.Title,
+		"content":   mem.Content,
+	}, nil
+}
+
+// --- 8. Real-Time Bus Stop & Route Query (backed by multi-provider internal/transit) ---
+
+func (r *Registry) runQueryBusRealtime(ctx context.Context, ec ExecContext, args map[string]any) (any, error) {
+	if r.transitSvc == nil {
+		return nil, fmt.Errorf("transit service unavailable")
+	}
+	query := strings.TrimSpace(strArg(args, "query", ""))
+	if query == "" {
+		return nil, fmt.Errorf("query is required")
+	}
+	city := strings.TrimSpace(strArg(args, "city", ec.Location))
+	mode := strings.ToLower(strings.TrimSpace(strArg(args, "mode", "route")))
+
+	sr, err := r.transitSvc.Search(ctx, query, city, 0, 0, "auto")
+	if err != nil {
+		return nil, err
+	}
+
+	if mode == "stop" && len(sr.Stops) > 0 {
+		st := sr.Stops[0]
+		arr, err := r.transitSvc.StopArrivals(ctx, st.Provider, st.StopID, st.Name, st.City, st.RoutesPreview)
+		if err != nil {
+			return nil, err
+		}
+		return arr, nil
+	}
+
+	if len(sr.Routes) > 0 {
+		rt := sr.Routes[0]
+		det, err := r.transitSvc.RouteDetail(ctx, rt.Provider, rt.Route, rt.Direction, rt.ServiceType, rt.City)
+		if err == nil {
+			return det, nil
+		}
+	}
+	if len(sr.Stops) > 0 {
+		st := sr.Stops[0]
+		if arr, err := r.transitSvc.StopArrivals(ctx, st.Provider, st.StopID, st.Name, st.City, st.RoutesPreview); err == nil {
+			return arr, nil
+		}
+	}
+	return sr, nil
 }

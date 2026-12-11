@@ -7,6 +7,7 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
@@ -71,6 +72,69 @@ class MediaHelper(private val context: Context) {
         }
         scaled.recycle()
         MediaAttachment(file = outFile, mimeType = "image/jpeg", displayName = outFile.name)
+    }
+
+    /**
+     * Copies a PDF / TXT / MD / CSV document URI into local cache with size guardrail (<= 12MB).
+     */
+    suspend fun prepareDocument(uri: Uri, maxBytes: Long = 12L * 1024 * 1024): MediaAttachment = withContext(Dispatchers.IO) {
+        var name = "document.pdf"
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val found = c.getString(idx)
+                    if (!found.isNullOrBlank()) name = found
+                }
+            }
+        }
+        val detectedMime = context.contentResolver.getType(uri).orEmpty().ifBlank {
+            when {
+                name.endsWith(".pdf", true) -> "application/pdf"
+                name.endsWith(".md", true) -> "text/markdown"
+                name.endsWith(".csv", true) -> "text/csv"
+                name.endsWith(".json", true) -> "application/json"
+                else -> "text/plain"
+            }
+        }
+        val safeName = name.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_").take(48)
+        val outFile = File(context.cacheDir, "doc_${System.currentTimeMillis()}_$safeName")
+        var total = 0L
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(outFile).use { out ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        outFile.delete()
+                        throw IllegalArgumentException("文档大小超过 ${maxBytes / (1024 * 1024)} MB 上限")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        } ?: throw IllegalArgumentException("无法读取所选文档")
+        MediaAttachment(file = outFile, mimeType = detectedMime, displayName = name)
+    }
+
+    /**
+     * Saves a persistent local thumbnail copy of a sent image so chat bubbles can preview it cleanly.
+     */
+    fun savePersistentThumb(sourceImage: File): String {
+        return try {
+            val dir = File(context.filesDir, "sent_thumbs").apply { mkdirs() }
+            // Keep at most 40 recent thumbnails to keep storage lean
+            val existing = dir.listFiles()?.sortedByDescending { it.lastModified() }.orEmpty()
+            if (existing.size >= 40) {
+                existing.drop(35).forEach { runCatching { it.delete() } }
+            }
+            val dst = File(dir, "thumb_${System.currentTimeMillis()}.jpg")
+            sourceImage.copyTo(dst, overwrite = true)
+            dst.absolutePath
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     /**

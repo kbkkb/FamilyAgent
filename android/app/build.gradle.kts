@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val propVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
         val propVersionName = (project.findProperty("appVersionName") as String?)?.trim()?.removePrefix("v")
-        versionCode = propVersionCode ?: 2
-        versionName = if (!propVersionName.isNullOrBlank()) propVersionName else "0.2.0"
+        versionCode = propVersionCode ?: 300
+        versionName = if (!propVersionName.isNullOrBlank()) propVersionName else "0.3.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -84,6 +84,7 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     // On-device short video transcoding / compression (<=480p)
     implementation("androidx.media3:media3-transformer:1.4.1")

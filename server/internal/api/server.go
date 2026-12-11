@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -21,6 +23,7 @@ import (
 	"github.com/kbkkb/FamilyAgent/server/internal/gemini"
 	"github.com/kbkkb/FamilyAgent/server/internal/quota"
 	"github.com/kbkkb/FamilyAgent/server/internal/tools"
+	"github.com/kbkkb/FamilyAgent/server/internal/transit"
 	"github.com/kbkkb/FamilyAgent/server/internal/updater"
 	"github.com/kbkkb/FamilyAgent/server/internal/version"
 )
@@ -33,9 +36,14 @@ type Server struct {
 	registry *tools.Registry
 	orch     *gemini.Orchestrator
 	upd      *updater.Manager
+	transit  *transit.Service
 }
 
 func NewServer(cfg *config.Config, store *db.Store, authMgr *auth.Manager, q *quota.Guard, reg *tools.Registry, orch *gemini.Orchestrator) *Server {
+	ts := transit.NewService(store, cfg)
+	if reg != nil {
+		reg.SetTransitService(ts)
+	}
 	return &Server{
 		cfg:      cfg,
 		store:    store,
@@ -43,11 +51,19 @@ func NewServer(cfg *config.Config, store *db.Store, authMgr *auth.Manager, q *qu
 		quota:    q,
 		registry: reg,
 		orch:     orch,
+		transit:  ts,
 	}
 }
 
 func (s *Server) SetUpdater(u *updater.Manager) {
 	s.upd = u
+}
+
+func (s *Server) SetTransitService(ts *transit.Service) {
+	s.transit = ts
+	if s.registry != nil {
+		s.registry.SetTransitService(ts)
+	}
 }
 
 func (s *Server) Router() http.Handler {
@@ -76,6 +92,10 @@ func (s *Server) Router() http.Handler {
 			r.Get("/app/update-check", s.handleAppUpdateCheck)
 			r.Get("/app/update-apk", s.handleAppUpdateAPK)
 
+			// Proactive trip + weather reminders & optional Cloud TTS proxy
+			r.Get("/reminders/upcoming", s.handleUpcomingReminders)
+			r.Post("/tts", s.handleCloudTTS)
+
 			r.Get("/conversations", s.handleListConversations)
 			r.Post("/conversations", s.handleCreateConversation)
 			r.Patch("/conversations/{id}", s.handleUpdateConversation)
@@ -92,6 +112,32 @@ func (s *Server) Router() http.Handler {
 			r.Get("/family/trips", s.handleListTrips)
 			r.Post("/family/trips", s.handleUpsertTrip)
 			r.Delete("/family/trips/{id}", s.handleDeleteTrip)
+
+			// Mobile Invite Issuance (admin OR delegated member with can_invite=true)
+			r.Group(func(r chi.Router) {
+				r.Use(s.auth.RequireAppCanInvite)
+				r.Get("/family/invites", s.handleAppListInvites)
+				r.Post("/family/invites", s.handleAppCreateInvite)
+				r.Delete("/family/invites/{code}", s.handleAppRevokeInvite)
+			})
+
+			// Mobile Family Member Permissions & Device Control (strictly admin only)
+			r.Group(func(r chi.Router) {
+				r.Use(s.auth.RequireAppAdmin)
+				r.Get("/family/members", s.handleAppListMembers)
+				r.Patch("/family/members/{id}", s.handleAppUpdateMemberPermissions)
+				r.Get("/family/devices", s.handleAppListDevices)
+				r.Post("/family/devices/{id}/revoke", s.handleAppRevokeDevice)
+			})
+
+			// Dedicated Bus Dashboard (HK KMB/Citybus live ETA + Mainland Amap/OSM/Custom pluggable engine)
+			r.Get("/transit/nearby", s.handleTransitNearby)
+			r.Get("/transit/stop-arrivals", s.handleTransitStopArrivals)
+			r.Get("/transit/search", s.handleTransitSearch)
+			r.Get("/transit/route-detail", s.handleTransitRouteDetail)
+			r.Get("/transit/favorites", s.handleListTransitFavorites)
+			r.Post("/transit/favorites", s.handleUpsertTransitFavorite)
+			r.Delete("/transit/favorites/{id}", s.handleDeleteTransitFavorite)
 		})
 	})
 
@@ -202,9 +248,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"device_id":         p.DeviceID,
 		"display_name":      p.DisplayName,
 		"role":              p.Role,
+		"can_invite":        p.CanInvite,
+		"can_edit_family":   p.CanEditFamily,
 		"server_version":    version.Version,
 		"active_provider":   s.orch.ActiveProviderName(r.Context()),
 		"active_model":      s.orch.ActiveModel(r.Context()),
+		"cloud_tts_enabled": s.isCloudTTSEnabled(r.Context()),
 		"enabled_tools":     toolNames,
 		"max_video_seconds": s.store.GetSettingInt(r.Context(), "max_video_seconds", s.cfg.MaxVideoSeconds),
 		"max_image_mb":      s.cfg.MaxImageMB,
@@ -285,6 +334,141 @@ func (s *Server) handleAppUpdateAPK(w http.ResponseWriter, r *http.Request) {
 	}
 	// http.ServeContent natively supports HTTP Range headers for incremental/resumable APK downloads!
 	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+}
+
+func (s *Server) isCloudTTSEnabled(ctx context.Context) bool {
+	return strings.EqualFold(s.store.GetSettingString(ctx, "tts_provider", "system"), "openai_compat") &&
+		strings.TrimSpace(s.store.GetSettingString(ctx, "tts_base_url", "")) != ""
+}
+
+// handleUpcomingReminders returns family trips occurring today or tomorrow enriched with cached destination weather.
+func (s *Server) handleUpcomingReminders(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	trips, err := s.store.ListSharedTrips(r.Context(), p.FamilyID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	items := make([]map[string]any, 0)
+
+	for _, tr := range trips {
+		td, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(tr.TripDate), now.Location())
+		if err != nil {
+			continue
+		}
+		daysUntil := int(td.Sub(today).Hours() / 24)
+		if daysUntil < 0 || daysUntil > 1 {
+			continue
+		}
+		weatherSummary := ""
+		dest := strings.TrimSpace(tr.Destination)
+		if dest != "" && s.registry != nil {
+			wCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			if wData, err := s.registry.FetchWeatherQuick(wCtx, dest); err == nil {
+				if wm, ok := wData.(map[string]any); ok {
+					if cur, ok := wm["current"].(map[string]any); ok {
+						weatherSummary = fmt.Sprintf("%s %v°C（体感 %v°C）", cur["condition"], cur["temp_c"], cur["feels_like_c"])
+					}
+				}
+			}
+			cancel()
+		}
+		items = append(items, map[string]any{
+			"trip_id":         tr.ID,
+			"title":           tr.Title,
+			"trip_date":       tr.TripDate,
+			"days_until":      daysUntil,
+			"origin":          tr.Origin,
+			"destination":     tr.Destination,
+			"train_or_flight": tr.TrainOrFlight,
+			"passenger_note":  tr.PassengerNote,
+			"details":         tr.Details,
+			"weather_summary": weatherSummary,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// handleCloudTTS proxies optional OpenAI-compatible /audio/speech endpoints (OpenAI TTS, SiliconFlow CosyVoice,
+// FishAudio, self-hosted Edge-TTS gateway, etc.) so Android voice call gets lifelike speech when configured.
+func (s *Server) handleCloudTTS(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !s.isCloudTTSEnabled(ctx) {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "cloud tts not configured", "fallback": "system"})
+		return
+	}
+	var req struct {
+		Text  string  `json:"text"`
+		Speed float64 `json:"speed"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	txt := strings.TrimSpace(req.Text)
+	if txt == "" {
+		writeErr(w, http.StatusBadRequest, "text is required")
+		return
+	}
+	if runes := []rune(txt); len(runes) > 1200 {
+		txt = string(runes[:1200])
+	}
+	speed := req.Speed
+	if speed < 0.5 || speed > 2.0 {
+		speed = 1.0
+	}
+
+	baseURL := strings.TrimRight(s.store.GetSettingString(ctx, "tts_base_url", ""), "/")
+	apiKey := s.store.GetSettingString(ctx, "tts_api_key", "")
+	model := s.store.GetSettingString(ctx, "tts_model", "tts-1")
+	voice := s.store.GetSettingString(ctx, "tts_voice", "alloy")
+	proxyURL := s.store.GetSettingString(ctx, "http_proxy_url", "")
+
+	endpoint := baseURL
+	if !strings.HasSuffix(strings.ToLower(endpoint), "/audio/speech") {
+		if !strings.HasSuffix(strings.ToLower(endpoint), "/v1") && !strings.Contains(strings.ToLower(endpoint), "/v1/") {
+			endpoint += "/v1"
+		}
+		endpoint += "/audio/speech"
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":           model,
+		"input":           txt,
+		"voice":           voice,
+		"response_format": "mp3",
+		"speed":           speed,
+	})
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		upReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	httpCli := gemini.NewHTTPClient(proxyURL, 30*time.Second)
+	resp, err := httpCli.Do(upReq)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "cloud tts request failed: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("cloud tts HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errRaw))))
+		return
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "audio/mpeg"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
@@ -441,9 +625,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 				mime = guessMIMEByExt(fh.Filename)
 			}
 			isVideo := strings.HasPrefix(strings.ToLower(mime), "video/")
+			isDoc := strings.EqualFold(mime, "application/pdf") || strings.HasPrefix(strings.ToLower(mime), "text/") || strings.EqualFold(mime, "application/json")
 			maxMB := s.cfg.MaxImageMB
-			if isVideo {
+			if isVideo || isDoc {
 				maxMB = s.cfg.MaxVideoMB
+				if maxMB < 12 {
+					maxMB = 12
+				}
 			}
 			if fh.Size > int64(maxMB)*1024*1024 {
 				writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("file %s exceeds limit of %d MB", fh.Filename, maxMB))
@@ -548,6 +736,10 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
+	if !p.CanEditFamily {
+		writeErr(w, http.StatusForbidden, "您当前没有编辑家庭共享记忆的权限，请联系管理员开启")
+		return
+	}
 	var m db.SharedMemory
 	if err := decodeJSON(r, &m); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -568,6 +760,10 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
+	if !p.CanEditFamily {
+		writeErr(w, http.StatusForbidden, "您当前没有删除家庭共享记忆的权限，请联系管理员开启")
+		return
+	}
 	if err := s.store.DeleteSharedMemory(r.Context(), p.FamilyID, chi.URLParam(r, "id")); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -590,6 +786,10 @@ func (s *Server) handleListTrips(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpsertTrip(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
+	if !p.CanEditFamily {
+		writeErr(w, http.StatusForbidden, "您当前没有编辑家庭共享行程的权限，请联系管理员开启")
+		return
+	}
 	var t db.SharedTrip
 	if err := decodeJSON(r, &t); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -610,6 +810,10 @@ func (s *Server) handleUpsertTrip(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteTrip(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
+	if !p.CanEditFamily {
+		writeErr(w, http.StatusForbidden, "您当前没有删除家庭共享行程的权限，请联系管理员开启")
+		return
+	}
 	if err := s.store.DeleteSharedTrip(r.Context(), p.FamilyID, chi.URLParam(r, "id")); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -698,6 +902,16 @@ func guessMIMEByExt(name string) string {
 		return "audio/mpeg"
 	case strings.HasSuffix(lower, ".wav"):
 		return "audio/wav"
+	case strings.HasSuffix(lower, ".pdf"):
+		return "application/pdf"
+	case strings.HasSuffix(lower, ".txt"):
+		return "text/plain"
+	case strings.HasSuffix(lower, ".md"):
+		return "text/markdown"
+	case strings.HasSuffix(lower, ".csv"):
+		return "text/csv"
+	case strings.HasSuffix(lower, ".json"):
+		return "application/json"
 	default:
 		return "application/octet-stream"
 	}

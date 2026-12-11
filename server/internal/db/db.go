@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS users (
 	totp_secret TEXT NOT NULL DEFAULT '',
 	totp_enabled INTEGER NOT NULL DEFAULT 0,
 	disabled INTEGER NOT NULL DEFAULT 0,
+	can_invite INTEGER NOT NULL DEFAULT 0,
+	can_edit_family INTEGER NOT NULL DEFAULT 1,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -175,6 +177,24 @@ CREATE TABLE IF NOT EXISTS member_profiles (
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_profiles_family ON member_profiles(family_id);
+
+CREATE TABLE IF NOT EXISTS transit_favorites (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	family_id TEXT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+	kind TEXT NOT NULL CHECK(kind IN ('stop', 'route_stop', 'route')),
+	provider TEXT NOT NULL DEFAULT '',
+	city TEXT NOT NULL DEFAULT '',
+	stop_id TEXT NOT NULL DEFAULT '',
+	stop_name TEXT NOT NULL DEFAULT '',
+	route TEXT NOT NULL DEFAULT '',
+	direction TEXT NOT NULL DEFAULT '',
+	service_type TEXT NOT NULL DEFAULT '1',
+	destination TEXT NOT NULL DEFAULT '',
+	label TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_transit_fav_user ON transit_favorites(user_id, created_at DESC);
 `
 
 var providerMigrations = []string{
@@ -183,6 +203,9 @@ var providerMigrations = []string{
 	`ALTER TABLE providers ADD COLUMN priority INTEGER NOT NULL DEFAULT 10`,
 	`UPDATE providers SET priority = 1 WHERE is_active = 1 AND priority = 10 AND NOT EXISTS (SELECT 1 FROM providers WHERE priority = 1)`,
 	`ALTER TABLE conversations ADD COLUMN user_deleted_at DATETIME`,
+	`ALTER TABLE users ADD COLUMN can_invite INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE users ADD COLUMN can_edit_family INTEGER NOT NULL DEFAULT 1`,
+	`UPDATE users SET can_invite = 1, can_edit_family = 1 WHERE role = 'admin'`,
 }
 
 func Open(dataDir string) (*Store, error) {

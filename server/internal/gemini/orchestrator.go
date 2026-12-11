@@ -74,6 +74,8 @@ type pendingTurn struct {
 	UserID         string
 	FamilyID       string
 	ConversationID string
+	IsNewConv      bool
+	FirstUserText  string
 	Providers      []db.Provider // Ordered failover chain
 	ChosenProvider db.Provider   // Winner that succeeded
 	ChosenModel    string
@@ -186,7 +188,9 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 
 	// 3. Ensure conversation belongs to user or auto-create
 	convID := strings.TrimSpace(in.ConversationID)
+	isNewConv := false
 	if convID == "" {
+		isNewConv = true
 		title := deriveTitle(in.Text, len(in.Media))
 		conv, err := o.store.CreateConversation(ctx, in.UserID, in.FamilyID, title)
 		if err != nil {
@@ -283,6 +287,11 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 			userParts = append(userParts, Part{
 				FileData: &FileData{MIMEType: up.MIMEType, FileURI: up.URI},
 			})
+		} else if strings.HasPrefix(strings.ToLower(med.MIMEType), "text/") || strings.EqualFold(med.MIMEType, "application/json") {
+			docText := truncateRunes(string(med.Bytes), 18000)
+			userParts = append(userParts, Part{
+				Text: fmt.Sprintf("【附件文档：%s】\n%s", med.Filename, docText),
+			})
 		} else {
 			userParts = append(userParts, InlineMediaPart(med.MIMEType, med.Bytes))
 		}
@@ -319,6 +328,8 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 		UserID:         in.UserID,
 		FamilyID:       in.FamilyID,
 		ConversationID: convID,
+		IsNewConv:      isNewConv,
+		FirstUserText:  text,
 		Providers:      chain,
 		HasVideo:       hasVideo,
 		SystemPrompt:   sysPrompt,
@@ -609,6 +620,12 @@ func formatToolStatus(toolName, fallback string, args map[string]any) string {
 		if from != "" && to != "" {
 			return fmt.Sprintf("正在查询 %s → %s 实时汇率…", strings.ToUpper(from), strings.ToUpper(to))
 		}
+	case "fetch_webpage":
+		return "正在读取网页正文内容…"
+	case "save_shared_memory":
+		if title, ok := args["title"].(string); ok && strings.TrimSpace(title) != "" {
+			return fmt.Sprintf("正在记住「%s」…", strings.TrimSpace(title))
+		}
 	}
 	return fallback
 }
@@ -648,6 +665,15 @@ func (o *Orchestrator) execCloudTools(ctx context.Context, pt *pendingTurn, call
 			}
 			logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Result: respMap}
 			parts[idx] = Part{FunctionResponse: &FunctionResponse{ID: call.ID, Name: call.Name, Response: respMap}}
+			if call.Name == "save_shared_memory" {
+				if saved, _ := respMap["saved"].(bool); saved {
+					_ = sink.SendEvent("memory_saved", map[string]any{
+						"id":      respMap["memory_id"],
+						"title":   respMap["title"],
+						"content": respMap["content"],
+					})
+				}
+			}
 		}(i, fc)
 	}
 	wg.Wait()
@@ -699,7 +725,62 @@ func (o *Orchestrator) finishTurn(ctx context.Context, pt *pendingTurn, reply st
 		return err
 	}
 	o.MaybeRefreshMemberProfileAsync(pt.UserID, pt.FamilyID)
+	if pt.IsNewConv && strings.TrimSpace(pt.FirstUserText) != "" && strings.TrimSpace(reply) != "" {
+		o.maybeRefineTitleAsync(pt.ConversationID, pt.UserID, pt.FamilyID, pt.FirstUserText, reply)
+	}
 	return nil
+}
+
+// maybeRefineTitleAsync generates a concise 6-12 char title after the first turn of a brand-new conversation.
+func (o *Orchestrator) maybeRefineTitleAsync(convID, userID, familyID, userText, assistantReply string) {
+	if len([]rune(strings.TrimSpace(userText))) <= 12 {
+		return // Already short and crisp
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if bst, err := o.quota.CheckBudget(ctx, familyID); err != nil || !bst.Allowed {
+			return
+		}
+		chain, err := o.ResolveProviderChain(ctx)
+		if err != nil || len(chain) == 0 {
+			return
+		}
+		prov := chain[0]
+		model := prov.DefaultModel
+		if len(prov.Models) > 0 {
+			model = prov.Models[0]
+		}
+		keys := o.Cooldown.OrderedKeys(prov.ID, prov.APIKeys)
+		key := ""
+		if len(keys) > 0 {
+			key = keys[0]
+		}
+		proxyURL := o.store.GetSettingString(ctx, "http_proxy_url", "")
+		prompt := fmt.Sprintf("请把下面这段对话总结为一个 6~12 字的简短中文标题，只输出标题本身，不要引号、句号或任何多余解释：\n用户：%s\n助手：%s",
+			truncateRunes(userText, 120), truncateRunes(assistantReply, 160))
+		contents := []Content{{Role: "user", Parts: []Part{{Text: prompt}}}}
+
+		var res *StreamResult
+		if prov.Protocol == "openai" {
+			res, err = NewOpenAIClient(prov.BaseURL, key, proxyURL).StreamGenerate(ctx, model, "只输出极简中文标题。", contents, nil, nil)
+		} else {
+			res, err = NewClient(prov.BaseURL, key, proxyURL).StreamGenerate(ctx, model, GenerateRequest{
+				Contents:         contents,
+				GenerationConfig: map[string]any{"maxOutputTokens": 32, "temperature": 0.2},
+			}, nil)
+		}
+		if err != nil || res == nil {
+			return
+		}
+		title := strings.TrimSpace(res.Text)
+		title = strings.Trim(title, "\"'“”《》【】。.!！?？\n\r ")
+		if title == "" {
+			return
+		}
+		title = truncateRunes(title, 18)
+		_ = o.store.UpdateConversation(ctx, convID, userID, title, nil)
+	}()
 }
 
 func (o *Orchestrator) buildSystemPrompt(ctx context.Context, familyID, userID, location string, voiceCallMode bool) string {

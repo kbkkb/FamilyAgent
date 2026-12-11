@@ -21,16 +21,19 @@ type Family struct {
 }
 
 type User struct {
-	ID           string    `json:"id"`
-	FamilyID     string    `json:"family_id"`
-	Username     string    `json:"username,omitempty"`
-	DisplayName  string    `json:"display_name"`
-	Role         string    `json:"role"`
-	PasswordHash string    `json:"-"`
-	TOTPSecret   string    `json:"-"`
-	TOTPEnabled  bool      `json:"totp_enabled"`
-	Disabled     bool      `json:"disabled"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID             string    `json:"id"`
+	FamilyID       string    `json:"family_id"`
+	Username       string    `json:"username,omitempty"`
+	DisplayName    string    `json:"display_name"`
+	Role           string    `json:"role"`
+	CanInvite      bool      `json:"can_invite"`
+	CanEditFamily  bool      `json:"can_edit_family"`
+	IsPrimaryAdmin bool      `json:"is_primary_admin"`
+	PasswordHash   string    `json:"-"`
+	TOTPSecret     string    `json:"-"`
+	TOTPEnabled    bool      `json:"totp_enabled"`
+	Disabled       bool      `json:"disabled"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type Device struct {
@@ -208,22 +211,25 @@ func (s *Store) EnsureBootstrap(ctx context.Context, adminUsername, adminPasswor
 	}
 
 	var u User
-	var totpEnabled, disabled int
+	var totpEnabled, disabled, canInvite, canEditFamily int
 	var uname sql.NullString
-	err = s.SQL.QueryRowContext(ctx, `SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, created_at FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1`).
-		Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &u.CreatedAt)
+	err = s.SQL.QueryRowContext(ctx, `SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, can_invite, can_edit_family, created_at FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1`).
+		Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &canInvite, &canEditFamily, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		u = User{
-			ID:           NewID("usr"),
-			FamilyID:     fam.ID,
-			Username:     adminUsername,
-			DisplayName:  "Admin",
-			Role:         "admin",
-			PasswordHash: adminPasswordHash,
-			CreatedAt:    time.Now().UTC(),
+			ID:             NewID("usr"),
+			FamilyID:       fam.ID,
+			Username:       adminUsername,
+			DisplayName:    "Admin",
+			Role:           "admin",
+			CanInvite:      true,
+			CanEditFamily:  true,
+			IsPrimaryAdmin: true,
+			PasswordHash:   adminPasswordHash,
+			CreatedAt:      time.Now().UTC(),
 		}
 		if _, err := s.SQL.ExecContext(ctx,
-			`INSERT INTO users (id, family_id, username, display_name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO users (id, family_id, username, display_name, role, password_hash, can_invite, can_edit_family, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)`,
 			u.ID, u.FamilyID, u.Username, u.DisplayName, u.Role, u.PasswordHash, u.CreatedAt,
 		); err != nil {
 			return nil, nil, false, fmt.Errorf("create default admin: %w", err)
@@ -233,8 +239,11 @@ func (s *Store) EnsureBootstrap(ctx context.Context, adminUsername, adminPasswor
 		return nil, nil, false, err
 	} else {
 		u.Username = uname.String
+		u.IsPrimaryAdmin = strings.TrimSpace(u.Username) != ""
 		u.TOTPEnabled = totpEnabled == 1
 		u.Disabled = disabled == 1
+		u.CanInvite = u.Role == "admin" || canInvite == 1
+		u.CanEditFamily = u.Role == "admin" || canEditFamily == 1
 	}
 	return &fam, &u, false, nil
 }
@@ -317,12 +326,12 @@ func (s *Store) GetSettingInt(ctx context.Context, key string, fallback int) int
 
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
 	var u User
-	var totpEnabled, disabled int
+	var totpEnabled, disabled, canInvite, canEditFamily int
 	var uname sql.NullString
 	err := s.SQL.QueryRowContext(ctx,
-		`SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, created_at FROM users WHERE username = ?`,
+		`SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, can_invite, can_edit_family, created_at FROM users WHERE username = ?`,
 		username,
-	).Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &u.CreatedAt)
+	).Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &canInvite, &canEditFamily, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -330,19 +339,22 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, 
 		return nil, err
 	}
 	u.Username = uname.String
+	u.IsPrimaryAdmin = strings.TrimSpace(u.Username) != ""
 	u.TOTPEnabled = totpEnabled == 1
 	u.Disabled = disabled == 1
+	u.CanInvite = u.Role == "admin" || canInvite == 1
+	u.CanEditFamily = u.Role == "admin" || canEditFamily == 1
 	return &u, nil
 }
 
 func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 	var u User
-	var totpEnabled, disabled int
+	var totpEnabled, disabled, canInvite, canEditFamily int
 	var uname sql.NullString
 	err := s.SQL.QueryRowContext(ctx,
-		`SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, created_at FROM users WHERE id = ?`,
+		`SELECT id, family_id, username, display_name, role, password_hash, totp_secret, totp_enabled, disabled, can_invite, can_edit_family, created_at FROM users WHERE id = ?`,
 		id,
-	).Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &u.CreatedAt)
+	).Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &u.PasswordHash, &u.TOTPSecret, &totpEnabled, &disabled, &canInvite, &canEditFamily, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -350,31 +362,37 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 		return nil, err
 	}
 	u.Username = uname.String
+	u.IsPrimaryAdmin = strings.TrimSpace(u.Username) != ""
 	u.TOTPEnabled = totpEnabled == 1
 	u.Disabled = disabled == 1
+	u.CanInvite = u.Role == "admin" || canInvite == 1
+	u.CanEditFamily = u.Role == "admin" || canEditFamily == 1
 	return &u, nil
 }
 
 func (s *Store) ListUsersByFamily(ctx context.Context, familyID string) ([]User, error) {
 	rows, err := s.SQL.QueryContext(ctx,
-		`SELECT id, family_id, username, display_name, role, totp_enabled, disabled, created_at FROM users WHERE family_id = ? ORDER BY created_at ASC`,
+		`SELECT id, family_id, username, display_name, role, totp_enabled, disabled, can_invite, can_edit_family, created_at FROM users WHERE family_id = ? ORDER BY created_at ASC`,
 		familyID,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []User
+	out := make([]User, 0)
 	for rows.Next() {
 		var u User
 		var uname sql.NullString
-		var totp, dis int
-		if err := rows.Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &totp, &dis, &u.CreatedAt); err != nil {
+		var totp, dis, canInv, canEdit int
+		if err := rows.Scan(&u.ID, &u.FamilyID, &uname, &u.DisplayName, &u.Role, &totp, &dis, &canInv, &canEdit, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		u.Username = uname.String
+		u.IsPrimaryAdmin = strings.TrimSpace(u.Username) != ""
 		u.TOTPEnabled = totp == 1
 		u.Disabled = dis == 1
+		u.CanInvite = u.Role == "admin" || canInv == 1
+		u.CanEditFamily = u.Role == "admin" || canEdit == 1
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -387,6 +405,83 @@ func (s *Store) SetUserDisabled(ctx context.Context, userID string, disabled boo
 	}
 	_, err := s.SQL.ExecContext(ctx, `UPDATE users SET disabled = ? WHERE id = ?`, val, userID)
 	return err
+}
+
+func (s *Store) UpdateUserPermissions(ctx context.Context, familyID, userID, role string, canInvite, canEditFamily, disabled bool) (*User, error) {
+	if role != "admin" && role != "member" {
+		return nil, errors.New("角色必须是 admin 或 member")
+	}
+	if role == "admin" {
+		canInvite = true
+		canEditFamily = true
+	}
+	boolInt := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	res, err := s.SQL.ExecContext(ctx,
+		`UPDATE users SET role = ?, can_invite = ?, can_edit_family = ?, disabled = ? WHERE id = ? AND family_id = ?`,
+		role, boolInt(canInvite), boolInt(canEditFamily), boolInt(disabled), userID, familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetUserByID(ctx, userID)
+}
+
+func (s *Store) CountActiveAdmins(ctx context.Context, familyID string) (int, error) {
+	var cnt int
+	err := s.SQL.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM users WHERE family_id = ? AND role = 'admin' AND disabled = 0`,
+		familyID,
+	).Scan(&cnt)
+	return cnt, err
+}
+
+func (s *Store) RevokeInviteCode(ctx context.Context, familyID, code, onlyCreatedBy string) error {
+	clean := strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
+	if clean == "" {
+		return ErrNotFound
+	}
+	var res sql.Result
+	var err error
+	if strings.TrimSpace(onlyCreatedBy) != "" {
+		res, err = s.SQL.ExecContext(ctx,
+			`DELETE FROM invite_codes WHERE family_id = ? AND REPLACE(UPPER(code), '-', '') = ? AND created_by = ? AND (used_by IS NULL OR used_by = '')`,
+			familyID, clean, onlyCreatedBy,
+		)
+	} else {
+		res, err = s.SQL.ExecContext(ctx,
+			`DELETE FROM invite_codes WHERE family_id = ? AND REPLACE(UPPER(code), '-', '') = ? AND (used_by IS NULL OR used_by = '')`,
+			familyID, clean,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("邀请码不存在、已被使用或无权撤销")
+	}
+	return nil
+}
+
+func (s *Store) RevokeDeviceInFamily(ctx context.Context, familyID, deviceID string) error {
+	res, err := s.SQL.ExecContext(ctx,
+		`UPDATE devices SET revoked_at = CURRENT_TIMESTAMP WHERE id = ? AND family_id = ? AND revoked_at IS NULL`,
+		deviceID, familyID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) UpdateUserDisplayName(ctx context.Context, userID, displayName string) error {
@@ -494,16 +589,23 @@ func (s *Store) RedeemInvite(ctx context.Context, code, displayName, deviceName,
 	}
 
 	now := time.Now().UTC()
+	isAdmin := inv.Role == "admin"
+	canInvInt := 0
+	if isAdmin {
+		canInvInt = 1
+	}
 	u := &User{
-		ID:          NewID("usr"),
-		FamilyID:    inv.FamilyID,
-		DisplayName: name,
-		Role:        inv.Role,
-		CreatedAt:   now,
+		ID:            NewID("usr"),
+		FamilyID:      inv.FamilyID,
+		DisplayName:   name,
+		Role:          inv.Role,
+		CanInvite:     isAdmin,
+		CanEditFamily: true,
+		CreatedAt:     now,
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users (id, family_id, display_name, role, created_at) VALUES (?, ?, ?, ?, ?)`,
-		u.ID, u.FamilyID, u.DisplayName, u.Role, u.CreatedAt,
+		`INSERT INTO users (id, family_id, display_name, role, can_invite, can_edit_family, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)`,
+		u.ID, u.FamilyID, u.DisplayName, u.Role, canInvInt, u.CreatedAt,
 	); err != nil {
 		return nil, nil, err
 	}

@@ -28,8 +28,144 @@ data class ChatMessageItem(
     val role: String, // "user" | "assistant"
     val content: String,
     val mediaSummary: String = "",
+    val localImagePath: String = "",
+    val savedMemoryId: String = "",
+    val savedMemoryTitle: String = "",
     val model: String = "",
     val createdAt: String = ""
+)
+
+data class UpcomingReminderItem(
+    val tripId: String,
+    val title: String,
+    val tripDate: String,
+    val daysUntil: Int,
+    val origin: String,
+    val destination: String,
+    val trainOrFlight: String,
+    val details: String,
+    val weatherSummary: String
+)
+
+data class TransitStopItem(
+    val stopId: String,
+    val provider: String,
+    val name: String,
+    val lat: Double = 0.0,
+    val lng: Double = 0.0,
+    val distanceM: Int = 0,
+    val city: String = "",
+    val routesPreview: List<String> = emptyList()
+)
+
+data class TransitEtaItem(
+    val minutes: Int,
+    val etaTime: String,
+    val stopsAway: Int,
+    val remark: String,
+    val isRealtime: Boolean
+)
+
+data class TransitArrivalRoute(
+    val route: String,
+    val company: String,
+    val provider: String,
+    val direction: String,
+    val serviceType: String,
+    val origin: String,
+    val destination: String,
+    val startTime: String,
+    val endTime: String,
+    val fare: String,
+    val stopSeq: Int,
+    val etas: List<TransitEtaItem>
+)
+
+data class TransitRouteSummary(
+    val provider: String,
+    val company: String,
+    val route: String,
+    val direction: String,
+    val serviceType: String,
+    val origin: String,
+    val destination: String,
+    val city: String,
+    val startTime: String,
+    val endTime: String,
+    val fare: String
+)
+
+data class TransitRouteStopPoint(
+    val seq: Int,
+    val stopId: String,
+    val name: String,
+    val lat: Double,
+    val lng: Double,
+    val nextEtaMin: Int,
+    val nextEtaText: String,
+    val busApproaching: Boolean
+)
+
+data class TransitNearbyResult(
+    val region: String,
+    val city: String,
+    val provider: String,
+    val realtimeSupported: Boolean,
+    val notice: String,
+    val stops: List<TransitStopItem>
+)
+
+data class TransitStopArrivalsResult(
+    val stopId: String,
+    val stopName: String,
+    val provider: String,
+    val city: String,
+    val realtimeSupported: Boolean,
+    val updatedAt: String,
+    val notice: String,
+    val arrivals: List<TransitArrivalRoute>
+)
+
+data class TransitSearchResult(
+    val query: String,
+    val city: String,
+    val provider: String,
+    val notice: String,
+    val stops: List<TransitStopItem>,
+    val routes: List<TransitRouteSummary>
+)
+
+data class TransitRouteDetailResult(
+    val provider: String,
+    val company: String,
+    val route: String,
+    val direction: String,
+    val oppositeDirection: String,
+    val serviceType: String,
+    val origin: String,
+    val destination: String,
+    val city: String,
+    val startTime: String,
+    val endTime: String,
+    val fare: String,
+    val realtimeSupported: Boolean,
+    val updatedAt: String,
+    val notice: String,
+    val stops: List<TransitRouteStopPoint>
+)
+
+data class TransitFavoriteItem(
+    val id: String,
+    val kind: String, // stop | route_stop | route
+    val provider: String,
+    val city: String,
+    val stopId: String,
+    val stopName: String,
+    val route: String,
+    val direction: String,
+    val serviceType: String,
+    val destination: String,
+    val label: String
 )
 
 data class SharedMemoryItem(
@@ -50,6 +186,36 @@ data class SharedTripItem(
     val trainOrFlight: String,
     val passengerNote: String,
     val details: String
+)
+
+data class InviteCodeItem(
+    val code: String,
+    val displayNameHint: String,
+    val role: String,
+    val expiresAt: String,
+    val usedBy: String,
+    val createdAt: String
+)
+
+data class FamilyMemberItem(
+    val id: String,
+    val displayName: String,
+    val role: String,
+    val canInvite: Boolean,
+    val canEditFamily: Boolean,
+    val isPrimaryAdmin: Boolean,
+    val disabled: Boolean,
+    val createdAt: String
+)
+
+data class FamilyDeviceItem(
+    val id: String,
+    val userId: String,
+    val userDisplayName: String,
+    val deviceName: String,
+    val lastIp: String,
+    val lastSeenAt: String,
+    val revokedAt: String
 )
 
 data class MediaAttachment(
@@ -83,6 +249,7 @@ sealed class StreamEvent {
     data class TextDelta(val text: String) : StreamEvent()
     data class Status(val message: String) : StreamEvent()
     data class BudgetWarning(val message: String) : StreamEvent()
+    data class MemorySaved(val id: String, val title: String, val content: String) : StreamEvent()
     data class ClientToolRequest(
         val turnToken: String,
         val conversationId: String,
@@ -138,6 +305,8 @@ class ApiClient(private val store: SessionStore) {
                 userId = user.getString("id"),
                 displayName = user.optString("display_name", displayName),
                 role = user.optString("role", "member"),
+                canInvite = user.optBoolean("can_invite", user.optString("role", "member") == "admin"),
+                canEditFamily = user.optBoolean("can_edit_family", true),
                 mtlsP12Base64 = p12Base64,
                 mtlsP12Password = p12Password
             )
@@ -280,6 +449,159 @@ class ApiClient(private val store: SessionStore) {
         authedJsonRequest("DELETE", "/api/v1/family/trips/$id", null)
     }
 
+    // --- Mobile Invite Issuance & Family Member Permissions ---
+
+    suspend fun listFamilyInvites(): List<InviteCodeItem> = withContext(Dispatchers.IO) {
+        val obj = authedJsonRequest("GET", "/api/v1/family/invites", null)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        List(arr.length()) { i ->
+            val it = arr.getJSONObject(i)
+            InviteCodeItem(
+                code = it.optString("code"),
+                displayNameHint = it.optString("display_name_hint"),
+                role = it.optString("role", "member"),
+                expiresAt = it.optString("expires_at"),
+                usedBy = it.optString("used_by"),
+                createdAt = it.optString("created_at")
+            )
+        }
+    }
+
+    suspend fun createFamilyInvite(displayNameHint: String, role: String, ttlMinutes: Int): InviteCodeItem =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("display_name_hint", displayNameHint.trim())
+                .put("role", role)
+                .put("ttl_minutes", ttlMinutes)
+                .toString()
+            val it = authedJsonRequest("POST", "/api/v1/family/invites", body)
+            InviteCodeItem(
+                code = it.optString("code"),
+                displayNameHint = it.optString("display_name_hint"),
+                role = it.optString("role", role),
+                expiresAt = it.optString("expires_at"),
+                usedBy = it.optString("used_by"),
+                createdAt = it.optString("created_at")
+            )
+        }
+
+    suspend fun revokeFamilyInvite(code: String) = withContext(Dispatchers.IO) {
+        authedJsonRequest("DELETE", "/api/v1/family/invites/${enc(code)}", null)
+    }
+
+    suspend fun listFamilyMembers(): List<FamilyMemberItem> = withContext(Dispatchers.IO) {
+        val obj = authedJsonRequest("GET", "/api/v1/family/members", null)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        List(arr.length()) { i ->
+            val it = arr.getJSONObject(i)
+            FamilyMemberItem(
+                id = it.optString("id"),
+                displayName = it.optString("display_name"),
+                role = it.optString("role", "member"),
+                canInvite = it.optBoolean("can_invite", false),
+                canEditFamily = it.optBoolean("can_edit_family", true),
+                isPrimaryAdmin = it.optBoolean("is_primary_admin", false),
+                disabled = it.optBoolean("disabled", false),
+                createdAt = it.optString("created_at")
+            )
+        }
+    }
+
+    suspend fun updateFamilyMemberPermissions(
+        userId: String,
+        role: String? = null,
+        canInvite: Boolean? = null,
+        canEditFamily: Boolean? = null,
+        disabled: Boolean? = null
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+        if (role != null) body.put("role", role)
+        if (canInvite != null) body.put("can_invite", canInvite)
+        if (canEditFamily != null) body.put("can_edit_family", canEditFamily)
+        if (disabled != null) body.put("disabled", disabled)
+        authedJsonRequest("PATCH", "/api/v1/family/members/${enc(userId)}", body.toString())
+    }
+
+    suspend fun listFamilyDevices(): List<FamilyDeviceItem> = withContext(Dispatchers.IO) {
+        val obj = authedJsonRequest("GET", "/api/v1/family/devices", null)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        List(arr.length()) { i ->
+            val it = arr.getJSONObject(i)
+            FamilyDeviceItem(
+                id = it.optString("id"),
+                userId = it.optString("user_id"),
+                userDisplayName = it.optString("user_display_name"),
+                deviceName = it.optString("device_name"),
+                lastIp = it.optString("last_ip"),
+                lastSeenAt = it.optString("last_seen_at"),
+                revokedAt = it.optString("revoked_at")
+            )
+        }
+    }
+
+    suspend fun revokeFamilyDevice(deviceId: String) = withContext(Dispatchers.IO) {
+        authedJsonRequest("POST", "/api/v1/family/devices/${enc(deviceId)}/revoke", "{}")
+    }
+
+    suspend fun fetchUpcomingReminders(): List<UpcomingReminderItem> = withContext(Dispatchers.IO) {
+        val obj = authedJsonRequest("GET", "/api/v1/reminders/upcoming", null)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        List(arr.length()) { i ->
+            val it = arr.getJSONObject(i)
+            UpcomingReminderItem(
+                tripId = it.optString("trip_id"),
+                title = it.optString("title"),
+                tripDate = it.optString("trip_date"),
+                daysUntil = it.optInt("days_until", 0),
+                origin = it.optString("origin"),
+                destination = it.optString("destination"),
+                trainOrFlight = it.optString("train_or_flight"),
+                details = it.optString("details"),
+                weatherSummary = it.optString("weather_summary")
+            )
+        }
+    }
+
+    /**
+     * Fetches lifelike MP3 speech from the optional server Cloud TTS proxy.
+     * Returns null when unconfigured (HTTP 501) or unreachable so caller falls back to local Android TTS cleanly.
+     */
+    suspend fun fetchCloudTtsAudio(cacheDir: File, text: String, speed: Float): File? = withContext(Dispatchers.IO) {
+        var session = store.load()
+        if (!session.isPaired) return@withContext null
+        val payload = JSONObject()
+            .put("text", text)
+            .put("speed", speed.toDouble().coerceIn(0.5, 2.0))
+            .toString()
+        val http = client(streaming = false)
+
+        fun buildReq(s: AuthSession): Request = Request.Builder()
+            .url("${s.serverUrl}/api/v1/tts")
+            .header("Authorization", "Bearer ${s.accessToken}")
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+
+        try {
+            var resp = http.newCall(buildReq(session)).execute()
+            if (resp.code == 401) {
+                resp.close()
+                if (!tryRefreshTokens()) return@withContext null
+                session = store.load()
+                resp = http.newCall(buildReq(session)).execute()
+            }
+            resp.use { r ->
+                if (!r.isSuccessful) return@withContext null
+                val bytes = r.body?.bytes() ?: return@withContext null
+                if (bytes.size < 256) return@withContext null
+                val out = File(cacheDir, "tts_${System.currentTimeMillis()}.mp3")
+                out.writeBytes(bytes)
+                out
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun streamChat(
         conversationId: String?,
         text: String,
@@ -408,6 +730,13 @@ class ApiClient(private val store: SessionStore) {
             "delta" -> onEvent(StreamEvent.TextDelta(obj.optString("text")))
             "status", "tool_status" -> onEvent(StreamEvent.Status(obj.optString("message")))
             "budget_warning" -> onEvent(StreamEvent.BudgetWarning(obj.optString("message")))
+            "memory_saved" -> onEvent(
+                StreamEvent.MemorySaved(
+                    id = obj.optString("id"),
+                    title = obj.optString("title"),
+                    content = obj.optString("content")
+                )
+            )
             "client_tool_request" -> {
                 val callsArr = obj.optJSONArray("calls") ?: JSONArray()
                 val calls = List(callsArr.length()) { i ->
@@ -503,6 +832,7 @@ class ApiClient(private val store: SessionStore) {
                     mime.startsWith("image/") -> "📷 图片"
                     mime.startsWith("audio/") -> "🎤 语音"
                     mime.startsWith("video/") -> "🎬 短视频"
+                    mime == "application/pdf" || mime.startsWith("text/") || mime == "application/json" -> "📄 文档"
                     else -> "📎 附件"
                 }
             }
@@ -664,5 +994,224 @@ class ApiClient(private val store: SessionStore) {
             }
         }
         return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    // --- Bus Dashboard APIs ---
+
+    private fun enc(v: String): String = URLEncoder.encode(v, "UTF-8")
+
+    private fun parseTransitStop(o: JSONObject): TransitStopItem {
+        val rp = o.optJSONArray("routes_preview") ?: JSONArray()
+        val preview = List(rp.length()) { i -> rp.optString(i) }.filter { it.isNotBlank() }
+        return TransitStopItem(
+            stopId = o.optString("stop_id"),
+            provider = o.optString("provider"),
+            name = o.optString("name"),
+            lat = o.optDouble("lat", 0.0),
+            lng = o.optDouble("lng", 0.0),
+            distanceM = o.optInt("distance_m", 0),
+            city = o.optString("city"),
+            routesPreview = preview
+        )
+    }
+
+    suspend fun fetchNearbyBusStops(
+        lat: Double,
+        lng: Double,
+        city: String = "",
+        provider: String = "auto"
+    ): TransitNearbyResult = withContext(Dispatchers.IO) {
+        val path = "/api/v1/transit/nearby?lat=$lat&lng=$lng&city=${enc(city)}&provider=${enc(provider)}"
+        val obj = authedJsonRequest("GET", path, null)
+        val arr = obj.optJSONArray("stops") ?: JSONArray()
+        TransitNearbyResult(
+            region = obj.optString("region"),
+            city = obj.optString("city"),
+            provider = obj.optString("provider"),
+            realtimeSupported = obj.optBoolean("realtime_supported", false),
+            notice = obj.optString("notice"),
+            stops = List(arr.length()) { i -> parseTransitStop(arr.getJSONObject(i)) }
+        )
+    }
+
+    suspend fun fetchBusStopArrivals(
+        provider: String,
+        stopId: String,
+        stopName: String,
+        city: String,
+        routesHint: List<String> = emptyList()
+    ): TransitStopArrivalsResult = withContext(Dispatchers.IO) {
+        val routesCsv = routesHint.joinToString(",")
+        val path = "/api/v1/transit/stop-arrivals?provider=${enc(provider)}&stop_id=${enc(stopId)}&stop_name=${enc(stopName)}&city=${enc(city)}&routes=${enc(routesCsv)}"
+        val obj = authedJsonRequest("GET", path, null)
+        val arr = obj.optJSONArray("arrivals") ?: JSONArray()
+        val arrivals = List(arr.length()) { i ->
+            val a = arr.getJSONObject(i)
+            val eArr = a.optJSONArray("etas") ?: JSONArray()
+            val etas = List(eArr.length()) { j ->
+                val e = eArr.getJSONObject(j)
+                TransitEtaItem(
+                    minutes = e.optInt("minutes", -1),
+                    etaTime = e.optString("eta_time"),
+                    stopsAway = e.optInt("stops_away", -1),
+                    remark = e.optString("remark"),
+                    isRealtime = e.optBoolean("is_realtime", false)
+                )
+            }
+            TransitArrivalRoute(
+                route = a.optString("route"),
+                company = a.optString("company"),
+                provider = a.optString("provider", provider),
+                direction = a.optString("direction", "O"),
+                serviceType = a.optString("service_type", "1"),
+                origin = a.optString("origin"),
+                destination = a.optString("destination"),
+                startTime = a.optString("start_time"),
+                endTime = a.optString("end_time"),
+                fare = a.optString("fare"),
+                stopSeq = a.optInt("stop_seq", 0),
+                etas = etas
+            )
+        }
+        TransitStopArrivalsResult(
+            stopId = obj.optString("stop_id", stopId),
+            stopName = obj.optString("stop_name", stopName),
+            provider = obj.optString("provider", provider),
+            city = obj.optString("city", city),
+            realtimeSupported = obj.optBoolean("realtime_supported", false),
+            updatedAt = obj.optString("updated_at"),
+            notice = obj.optString("notice"),
+            arrivals = arrivals
+        )
+    }
+
+    suspend fun searchBus(
+        query: String,
+        city: String,
+        lat: Double,
+        lng: Double,
+        provider: String = "auto"
+    ): TransitSearchResult = withContext(Dispatchers.IO) {
+        val path = "/api/v1/transit/search?q=${enc(query)}&city=${enc(city)}&lat=$lat&lng=$lng&provider=${enc(provider)}"
+        val obj = authedJsonRequest("GET", path, null)
+        val sArr = obj.optJSONArray("stops") ?: JSONArray()
+        val rArr = obj.optJSONArray("routes") ?: JSONArray()
+        TransitSearchResult(
+            query = obj.optString("query", query),
+            city = obj.optString("city", city),
+            provider = obj.optString("provider", provider),
+            notice = obj.optString("notice"),
+            stops = List(sArr.length()) { i -> parseTransitStop(sArr.getJSONObject(i)) },
+            routes = List(rArr.length()) { i ->
+                val r = rArr.getJSONObject(i)
+                TransitRouteSummary(
+                    provider = r.optString("provider"),
+                    company = r.optString("company"),
+                    route = r.optString("route"),
+                    direction = r.optString("direction", "O"),
+                    serviceType = r.optString("service_type", "1"),
+                    origin = r.optString("origin"),
+                    destination = r.optString("destination"),
+                    city = r.optString("city", city),
+                    startTime = r.optString("start_time"),
+                    endTime = r.optString("end_time"),
+                    fare = r.optString("fare")
+                )
+            }
+        )
+    }
+
+    suspend fun fetchBusRouteDetail(
+        provider: String,
+        route: String,
+        direction: String = "O",
+        serviceType: String = "1",
+        city: String = ""
+    ): TransitRouteDetailResult = withContext(Dispatchers.IO) {
+        val path = "/api/v1/transit/route-detail?provider=${enc(provider)}&route=${enc(route)}&direction=${enc(direction)}&service_type=${enc(serviceType)}&city=${enc(city)}"
+        val obj = authedJsonRequest("GET", path, null)
+        val stArr = obj.optJSONArray("stops") ?: JSONArray()
+        TransitRouteDetailResult(
+            provider = obj.optString("provider", provider),
+            company = obj.optString("company"),
+            route = obj.optString("route", route),
+            direction = obj.optString("direction", direction),
+            oppositeDirection = obj.optString("opposite_direction"),
+            serviceType = obj.optString("service_type", serviceType),
+            origin = obj.optString("origin"),
+            destination = obj.optString("destination"),
+            city = obj.optString("city", city),
+            startTime = obj.optString("start_time"),
+            endTime = obj.optString("end_time"),
+            fare = obj.optString("fare"),
+            realtimeSupported = obj.optBoolean("realtime_supported", false),
+            updatedAt = obj.optString("updated_at"),
+            notice = obj.optString("notice"),
+            stops = List(stArr.length()) { i ->
+                val st = stArr.getJSONObject(i)
+                TransitRouteStopPoint(
+                    seq = st.optInt("seq", i + 1),
+                    stopId = st.optString("stop_id"),
+                    name = st.optString("name"),
+                    lat = st.optDouble("lat", 0.0),
+                    lng = st.optDouble("lng", 0.0),
+                    nextEtaMin = st.optInt("next_eta_min", -1),
+                    nextEtaText = st.optString("next_eta_text"),
+                    busApproaching = st.optBoolean("bus_approaching", false)
+                )
+            }
+        )
+    }
+
+    suspend fun listTransitFavorites(): List<TransitFavoriteItem> = withContext(Dispatchers.IO) {
+        val obj = authedJsonRequest("GET", "/api/v1/transit/favorites", null)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        List(arr.length()) { i ->
+            val f = arr.getJSONObject(i)
+            TransitFavoriteItem(
+                id = f.optString("id"),
+                kind = f.optString("kind", "stop"),
+                provider = f.optString("provider"),
+                city = f.optString("city"),
+                stopId = f.optString("stop_id"),
+                stopName = f.optString("stop_name"),
+                route = f.optString("route"),
+                direction = f.optString("direction"),
+                serviceType = f.optString("service_type", "1"),
+                destination = f.optString("destination"),
+                label = f.optString("label")
+            )
+        }
+    }
+
+    suspend fun saveTransitFavorite(
+        kind: String,
+        provider: String,
+        city: String,
+        stopId: String,
+        stopName: String,
+        route: String = "",
+        direction: String = "",
+        serviceType: String = "1",
+        destination: String = "",
+        label: String = ""
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("kind", kind)
+            .put("provider", provider)
+            .put("city", city)
+            .put("stop_id", stopId)
+            .put("stop_name", stopName)
+            .put("route", route)
+            .put("direction", direction)
+            .put("service_type", serviceType)
+            .put("destination", destination)
+            .put("label", label)
+            .toString()
+        authedJsonRequest("POST", "/api/v1/transit/favorites", body)
+    }
+
+    suspend fun deleteTransitFavorite(id: String) = withContext(Dispatchers.IO) {
+        authedJsonRequest("DELETE", "/api/v1/transit/favorites/$id", null)
     }
 }

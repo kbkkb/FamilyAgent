@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -469,6 +470,16 @@ func TestRecordSeparationAndMemberHabitProfiler(t *testing.T) {
 		bodyStr := string(bodyBytes)
 		w.Header().Set("Content-Type", "text/event-stream")
 
+		// If this is the async title refinement call, return a short refined title cleanly
+		if strings.Contains(bodyStr, "只输出极简中文标题") {
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []any{map[string]any{"delta": map[string]any{"content": "深圳天气与高铁出行"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", payload)
+			return
+		}
+
 		// If this is the profiler summarization call, return structured JSON profile
 		if strings.Contains(bodyStr, "成员习惯与情况分析师") {
 			reply := `{"summary":"成员经常关注深圳天气且偏爱早班高铁出行，提问简洁直接。","habits":["常查深圳实时天气","偏好直接给出行建议"],"preferences":["偏好早班高铁二等座"],"recent_topics":["深圳天气","周末出行"]}`
@@ -481,9 +492,9 @@ func TestRecordSeparationAndMemberHabitProfiler(t *testing.T) {
 		}
 
 		n := callIdx.Add(1)
-		if n == 2 {
+		if strings.Contains(bodyStr, "明天出门要带伞吗") {
 			lastPromptForA = bodyStr
-		} else if n == 3 {
+		} else if strings.Contains(bodyStr, `"你好"`) && n >= 2 {
 			lastPromptForB = bodyStr
 		}
 		payload, _ := json.Marshal(map[string]any{
@@ -617,5 +628,442 @@ func TestRecordSeparationAndMemberHabitProfiler(t *testing.T) {
 	restoredList, _ := store.ListConversationsForUser(ctx, uidA, 10)
 	if len(restoredList) != 2 { // convID restored + new conv from req2
 		t.Fatalf("expected 2 phone conversations after restore, got %d", len(restoredList))
+	}
+}
+
+func TestV02Features_MemorySavedSSE_Reminders_CloudTTS_And_DocUpload(t *testing.T) {
+	var geminiTurn atomic.Int32
+	var sawTextDoc atomic.Bool
+	var sawPDFInline atomic.Bool
+
+	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyStr := string(bodyBytes)
+		// Ignore async title refinement calls
+		if strings.Contains(bodyStr, "生成极简中文对话标题") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"体检报告与饮食记录"}]}}]}`))
+			return
+		}
+		n := geminiTurn.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+
+		if n == 1 {
+			if strings.Contains(bodyStr, "空腹血糖 5.4") {
+				sawTextDoc.Store(true)
+			}
+			if strings.Contains(bodyStr, `"mimeType":"application/pdf"`) {
+				sawPDFInline.Store(true)
+			}
+			chunk := map[string]any{
+				"candidates": []any{
+					map[string]any{
+						"content": map[string]any{
+							"role": "model",
+							"parts": []any{
+								map[string]any{
+									"functionCall": map[string]any{
+										"id":   "fc_mem_1",
+										"name": "save_shared_memory",
+										"args": map[string]any{
+											"category": "preference",
+											"title":    "爸爸血糖关注点",
+											"content":  "需要控制甜食，定期复查空腹血糖",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			fl.Flush()
+			return
+		}
+
+		chunk := map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role":  "model",
+						"parts": []any{map[string]any{"text": "已查看您上传的 PDF 与体检说明，并记入家庭共享记忆。"}},
+					},
+					"finishReason": "STOP",
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		fl.Flush()
+	}))
+	defer mockGemini.Close()
+
+	mockTTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/v1/audio/speech") {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-tts-demo" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-MOCK-MP3-PAYLOAD-FOR-TEST-0123456789"))
+	}))
+	defer mockTTS.Close()
+
+	srv, store, fam, adminUser := setupTestEnv(t, mockGemini.URL)
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	ctx := context.Background()
+	inv, err := store.CreateInviteCode(ctx, fam.ID, "妈", "member", adminUser.ID, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	redeemBody, _ := json.Marshal(map[string]string{
+		"invite_code":        inv.Code,
+		"device_name":        "Phone-V02",
+		"device_fingerprint": "fp-v02",
+	})
+	rResp, err := http.Post(ts.URL+"/api/v1/auth/redeem", "application/json", bytes.NewReader(redeemBody))
+	if err != nil || rResp.StatusCode != 200 {
+		t.Fatalf("redeem failed: %v", err)
+	}
+	var rOut map[string]any
+	_ = json.NewDecoder(rResp.Body).Decode(&rOut)
+	_ = rResp.Body.Close()
+	token := rOut["access_token"].(string)
+
+	// 1. Cloud TTS defaults to unconfigured (501 fallback) and /api/v1/me reports cloud_tts_enabled=false
+	meReq1, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/me", nil)
+	meReq1.Header.Set("Authorization", "Bearer "+token)
+	meResp1, _ := http.DefaultClient.Do(meReq1)
+	var meOut1 map[string]any
+	_ = json.NewDecoder(meResp1.Body).Decode(&meOut1)
+	_ = meResp1.Body.Close()
+	if meOut1["cloud_tts_enabled"] != false {
+		t.Fatalf("expected cloud_tts_enabled=false by default, got %v", meOut1["cloud_tts_enabled"])
+	}
+
+	ttsReq1, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tts", bytes.NewBufferString(`{"text":"你好世界","speed":1.0}`))
+	ttsReq1.Header.Set("Authorization", "Bearer "+token)
+	ttsReq1.Header.Set("Content-Type", "application/json")
+	ttsResp1, _ := http.DefaultClient.Do(ttsReq1)
+	if ttsResp1.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected 501 when cloud TTS unconfigured, got %d", ttsResp1.StatusCode)
+	}
+	_ = ttsResp1.Body.Close()
+
+	// 2. Enable Cloud TTS -> /api/v1/me reports true and /api/v1/tts streams MP3 bytes
+	_ = store.SetSetting(ctx, "tts_provider", "openai_compat")
+	_ = store.SetSetting(ctx, "tts_base_url", mockTTS.URL)
+	_ = store.SetSetting(ctx, "tts_api_key", "sk-tts-demo")
+	_ = store.SetSetting(ctx, "tts_model", "tts-1")
+	_ = store.SetSetting(ctx, "tts_voice", "alloy")
+
+	ttsReq2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tts", bytes.NewBufferString(`{"text":"早上好，今天记得带伞","speed":1.1}`))
+	ttsReq2.Header.Set("Authorization", "Bearer "+token)
+	ttsReq2.Header.Set("Content-Type", "application/json")
+	ttsResp2, err := http.DefaultClient.Do(ttsReq2)
+	if err != nil || ttsResp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on configured cloud TTS, got status=%d err=%v", ttsResp2.StatusCode, err)
+	}
+	mp3Bytes, _ := io.ReadAll(ttsResp2.Body)
+	_ = ttsResp2.Body.Close()
+	if !strings.Contains(string(mp3Bytes), "ID3-MOCK-MP3") {
+		t.Fatalf("unexpected TTS audio payload: %q", string(mp3Bytes))
+	}
+
+	// 3. Upcoming reminders endpoint returns ONLY today & tomorrow trips
+	now := time.Now()
+	todayStr := now.Format("2006-01-02")
+	tomorrowStr := now.AddDate(0, 0, 1).Format("2006-01-02")
+	farStr := now.AddDate(0, 0, 6).Format("2006-01-02")
+	_ = store.UpsertSharedTrip(ctx, &db.SharedTrip{FamilyID: fam.ID, Title: "今天高铁", TripDate: todayStr, Origin: "上海", Destination: "", TrainOrFlight: "G101", CreatedBy: adminUser.ID})
+	_ = store.UpsertSharedTrip(ctx, &db.SharedTrip{FamilyID: fam.ID, Title: "明天航班", TripDate: tomorrowStr, Origin: "北京", Destination: "", TrainOrFlight: "CA1234", CreatedBy: adminUser.ID})
+	_ = store.UpsertSharedTrip(ctx, &db.SharedTrip{FamilyID: fam.ID, Title: "下周远行", TripDate: farStr, Origin: "广州", Destination: "", TrainOrFlight: "G800", CreatedBy: adminUser.ID})
+
+	remReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/reminders/upcoming", nil)
+	remReq.Header.Set("Authorization", "Bearer "+token)
+	remResp, err := http.DefaultClient.Do(remReq)
+	if err != nil || remResp.StatusCode != http.StatusOK {
+		t.Fatalf("upcoming reminders failed: %v", err)
+	}
+	var remOut struct {
+		Items []struct {
+			Title     string `json:"title"`
+			DaysUntil int    `json:"days_until"`
+		} `json:"items"`
+	}
+	_ = json.NewDecoder(remResp.Body).Decode(&remOut)
+	_ = remResp.Body.Close()
+	if len(remOut.Items) != 2 {
+		t.Fatalf("expected exactly 2 upcoming reminders (today & tomorrow), got %+v", remOut.Items)
+	}
+
+	// 4. Multipart PDF + TXT upload triggers inline text + application/pdf part & emits SSE memory_saved event
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("text", "帮我看这两份体检文档并记住血糖注意事项")
+	wTxt, _ := mw.CreateFormFile("media", "notes.txt")
+	_, _ = wTxt.Write([]byte("空腹血糖 5.4 mmol/L，建议清淡饮食"))
+	wPdf, _ := mw.CreateFormFile("media", "report.pdf")
+	_, _ = wPdf.Write([]byte("%PDF-1.4\n%MockPDFContent\n"))
+	_ = mw.Close()
+
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/chat/stream", &mpBuf)
+	upReq.Header.Set("Authorization", "Bearer "+token)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusOK {
+		t.Fatalf("multipart doc upload failed: %v", err)
+	}
+	sseBytes, _ := io.ReadAll(upResp.Body)
+	_ = upResp.Body.Close()
+	sseText := string(sseBytes)
+
+	if !sawTextDoc.Load() {
+		t.Errorf("expected plain text document content to be forwarded to model")
+	}
+	if !sawPDFInline.Load() {
+		t.Errorf("expected application/pdf inlineData part to be forwarded to model")
+	}
+	if !strings.Contains(sseText, "event: memory_saved") || !strings.Contains(sseText, "爸爸血糖关注点") {
+		t.Errorf("expected SSE memory_saved event in stream, got:\n%s", sseText)
+	}
+	if !strings.Contains(sseText, "event: done") {
+		t.Errorf("expected done event in stream, got:\n%s", sseText)
+	}
+}
+
+func TestTransitEndpointsAndFavoriteIsolation(t *testing.T) {
+	srv, store, fam, adminUser := setupTestEnv(t, "http://127.0.0.1:1")
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	ctx := context.Background()
+
+	redeem := func(hint string) string {
+		inv, _ := store.CreateInviteCode(ctx, fam.ID, hint, "member", adminUser.ID, 10*time.Minute)
+		b, _ := json.Marshal(map[string]string{"invite_code": inv.Code, "device_name": "Dev-" + hint, "device_fingerprint": "fp-" + hint})
+		resp, err := http.Post(ts.URL+"/api/v1/auth/redeem", "application/json", bytes.NewReader(b))
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("redeem %s failed: %v", hint, err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		return out["access_token"].(string)
+	}
+
+	tokA := redeem("爸")
+	tokB := redeem("妈")
+
+	// Member A saves a favorite stop twice -> deduplicated to 1 record
+	favBody := `{"kind":"route_stop","provider":"hk_kmb","city":"香港","stop_id":"STOP_1","stop_name":"旺角街市","route":"1A","direction":"O","destination":"中秀茂坪","label":"1A · 旺角街市"}`
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/transit/favorites", strings.NewReader(favBody))
+		req.Header.Set("Authorization", "Bearer "+tokA)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("save favorite #%d failed: %v", i, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	listA, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/transit/favorites", nil)
+	listA.Header.Set("Authorization", "Bearer "+tokA)
+	respA, _ := http.DefaultClient.Do(listA)
+	var outA struct {
+		Items []db.TransitFavorite `json:"items"`
+	}
+	_ = json.NewDecoder(respA.Body).Decode(&outA)
+	_ = respA.Body.Close()
+	if len(outA.Items) != 1 || outA.Items[0].Route != "1A" {
+		t.Fatalf("expected 1 deduplicated favorite for Member A, got %+v", outA.Items)
+	}
+
+	// Member B cannot see or delete Member A's private bus favorites
+	listB, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/transit/favorites", nil)
+	listB.Header.Set("Authorization", "Bearer "+tokB)
+	respB, _ := http.DefaultClient.Do(listB)
+	var outB struct {
+		Items []db.TransitFavorite `json:"items"`
+	}
+	_ = json.NewDecoder(respB.Body).Decode(&outB)
+	_ = respB.Body.Close()
+	if len(outB.Items) != 0 {
+		t.Fatalf("expected 0 favorites for Member B, got %+v", outB.Items)
+	}
+
+	// Member A deletes own favorite cleanly
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/transit/favorites/"+outA.Items[0].ID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+tokA)
+	delResp, _ := http.DefaultClient.Do(delReq)
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting favorite, got %d", delResp.StatusCode)
+	}
+	_ = delResp.Body.Close()
+}
+
+func TestMobileAdminInvitesAndPermissionGuardrails(t *testing.T) {
+	srv, store, fam, primaryAdmin := setupTestEnv(t, "http://127.0.0.1:1")
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	ctx := context.Background()
+
+	redeemRole := func(hint, role string) (token, uid, devID string) {
+		inv, err := store.CreateInviteCode(ctx, fam.ID, hint, role, primaryAdmin.ID, 10*time.Minute)
+		if err != nil {
+			t.Fatalf("create invite %s: %v", hint, err)
+		}
+		b, _ := json.Marshal(map[string]string{
+			"invite_code":        inv.Code,
+			"device_name":        "Phone-" + hint,
+			"device_fingerprint": "fp-" + hint,
+		})
+		resp, err := http.Post(ts.URL+"/api/v1/auth/redeem", "application/json", bytes.NewReader(b))
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("redeem %s failed: status=%d err=%v", hint, resp.StatusCode, err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		u := out["user"].(map[string]any)
+		return out["access_token"].(string), u["id"].(string), out["device_id"].(string)
+	}
+
+	doReq := func(method, path, token, body string) *http.Response {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s err: %v", method, path, err)
+		}
+		return resp
+	}
+
+	admTok, admUID, _ := redeemRole("手机管理员", "admin")
+	memTok, memUID, memDevID := redeemRole("普通成员", "member")
+
+	// 1. Plain member is forbidden from inviting or viewing members
+	for _, tc := range []struct{ m, p, b string }{
+		{http.MethodGet, "/api/v1/family/invites", ""},
+		{http.MethodPost, "/api/v1/family/invites", `{"display_name_hint":"朋友","role":"member"}`},
+		{http.MethodGet, "/api/v1/family/members", ""},
+		{http.MethodGet, "/api/v1/family/devices", ""},
+	} {
+		resp := doReq(tc.m, tc.p, memTok, tc.b)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for plain member on %s %s, got %d", tc.m, tc.p, resp.StatusCode)
+		}
+	}
+
+	// 2. Mobile admin creates an admin invite & revokes a disposable member invite
+	rAdmInv := doReq(http.MethodPost, "/api/v1/family/invites", admTok, `{"display_name_hint":"副管","role":"admin","ttl_minutes":30}`)
+	if rAdmInv.StatusCode != http.StatusOK {
+		t.Fatalf("mobile admin create admin invite failed: %d", rAdmInv.StatusCode)
+	}
+	var admInv db.InviteCode
+	_ = json.NewDecoder(rAdmInv.Body).Decode(&admInv)
+	_ = rAdmInv.Body.Close()
+
+	rDisp := doReq(http.MethodPost, "/api/v1/family/invites", admTok, `{"display_name_hint":"撤销测试","role":"member","ttl_minutes":10}`)
+	var dispInv db.InviteCode
+	_ = json.NewDecoder(rDisp.Body).Decode(&dispInv)
+	_ = rDisp.Body.Close()
+
+	rRev := doReq(http.MethodDelete, "/api/v1/family/invites/"+dispInv.Code, admTok, "")
+	_ = rRev.Body.Close()
+	if rRev.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoking unused invite, got %d", rRev.StatusCode)
+	}
+	// Redeeming revoked invite must fail
+	redeemRev, _ := http.Post(ts.URL+"/api/v1/auth/redeem", "application/json", strings.NewReader(fmt.Sprintf(`{"invite_code":%q}`, dispInv.Code)))
+	_ = redeemRev.Body.Close()
+	if redeemRev.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 redeeming revoked invite, got %d", redeemRev.StatusCode)
+	}
+
+	// 3. Guardrails: mobile admin cannot modify self (400) or primary Web admin (403)
+	rSelf := doReq(http.MethodPatch, "/api/v1/family/members/"+admUID, admTok, `{"role":"member"}`)
+	_ = rSelf.Body.Close()
+	if rSelf.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 modifying self, got %d", rSelf.StatusCode)
+	}
+	rPrim := doReq(http.MethodPatch, "/api/v1/family/members/"+primaryAdmin.ID, admTok, `{"disabled":true}`)
+	_ = rPrim.Body.Close()
+	if rPrim.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 modifying primary bootstrap admin, got %d", rPrim.StatusCode)
+	}
+
+	// 4. Mobile admin delegates can_invite=true and revokes can_edit_family=false on Member
+	rPatch := doReq(http.MethodPatch, "/api/v1/family/members/"+memUID, admTok, `{"can_invite":true,"can_edit_family":false}`)
+	_ = rPatch.Body.Close()
+	if rPatch.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating member perms, got %d", rPatch.StatusCode)
+	}
+
+	// Verify /api/v1/me reflects updated live permissions immediately
+	rMe := doReq(http.MethodGet, "/api/v1/me", memTok, "")
+	var meOut map[string]any
+	_ = json.NewDecoder(rMe.Body).Decode(&meOut)
+	_ = rMe.Body.Close()
+	if meOut["can_invite"] != true || meOut["can_edit_family"] != false {
+		t.Fatalf("expected live me perms can_invite=true can_edit_family=false, got %+v", meOut)
+	}
+
+	// 5. Delegated member cannot escalate to admin invite, cannot see admin's invite, and cannot edit shared memories
+	rEsc := doReq(http.MethodPost, "/api/v1/family/invites", memTok, `{"role":"admin"}`)
+	_ = rEsc.Body.Close()
+	if rEsc.StatusCode != http.StatusForbidden {
+		t.Fatalf("privilege escalation blocked failed: got %d", rEsc.StatusCode)
+	}
+	rMemInv := doReq(http.MethodPost, "/api/v1/family/invites", memTok, `{"display_name_hint":"表弟","role":"member","ttl_minutes":15}`)
+	if rMemInv.StatusCode != http.StatusOK {
+		t.Fatalf("delegated member should issue member invite, got %d", rMemInv.StatusCode)
+	}
+	_ = rMemInv.Body.Close()
+
+	rListMemInv := doReq(http.MethodGet, "/api/v1/family/invites", memTok, "")
+	listBody, _ := io.ReadAll(rListMemInv.Body)
+	_ = rListMemInv.Body.Close()
+	if strings.Contains(string(listBody), admInv.Code) {
+		t.Fatalf("delegated non-admin must NOT see admin invite created by owner")
+	}
+
+	rEditMem := doReq(http.MethodPost, "/api/v1/family/memories", memTok, `{"category":"note","title":"t","content":"c"}`)
+	_ = rEditMem.Body.Close()
+	if rEditMem.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 editing family memory when can_edit_family=false, got %d", rEditMem.StatusCode)
+	}
+	rReadMem := doReq(http.MethodGet, "/api/v1/family/memories", memTok, "")
+	_ = rReadMem.Body.Close()
+	if rReadMem.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 reading family memory, got %d", rReadMem.StatusCode)
+	}
+
+	// 6. Mobile admin kicks member's device -> immediate 401
+	rKick := doReq(http.MethodPost, "/api/v1/family/devices/"+memDevID+"/revoke", admTok, "{}")
+	_ = rKick.Body.Close()
+	if rKick.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoking member device, got %d", rKick.StatusCode)
+	}
+	rAfterKick := doReq(http.MethodGet, "/api/v1/me", memTok, "")
+	_ = rAfterKick.Body.Close()
+	if rAfterKick.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected immediate 401 after device kick, got %d", rAfterKick.StatusCode)
 	}
 }

@@ -28,12 +28,18 @@ type ctxKey string
 const principalKey ctxKey = "principal"
 
 type Principal struct {
-	UserID      string
-	FamilyID    string
-	DeviceID    string
-	DisplayName string
-	Role        string
-	ClientIP    string
+	UserID        string
+	FamilyID      string
+	DeviceID      string
+	DisplayName   string
+	Role          string
+	CanInvite     bool
+	CanEditFamily bool
+	ClientIP      string
+}
+
+func (p *Principal) IsAdmin() bool {
+	return p != nil && p.Role == "admin"
 }
 
 type Claims struct {
@@ -215,12 +221,14 @@ func (m *Manager) RequireAppAuth(next http.Handler) http.Handler {
 		_ = m.store.TouchDevice(r.Context(), dev.ID, ip)
 
 		p := &Principal{
-			UserID:      user.ID,
-			FamilyID:    user.FamilyID,
-			DeviceID:    dev.ID,
-			DisplayName: user.DisplayName,
-			Role:        user.Role,
-			ClientIP:    ip,
+			UserID:        user.ID,
+			FamilyID:      user.FamilyID,
+			DeviceID:      dev.ID,
+			DisplayName:   user.DisplayName,
+			Role:          user.Role,
+			CanInvite:     user.Role == "admin" || user.CanInvite,
+			CanEditFamily: user.Role == "admin" || user.CanEditFamily,
+			ClientIP:      ip,
 		}
 		ctx := context.WithValue(r.Context(), principalKey, p)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -250,13 +258,39 @@ func (m *Manager) RequireAdminAuth(next http.Handler) http.Handler {
 			return
 		}
 		p := &Principal{
-			UserID:      user.ID,
-			FamilyID:    user.FamilyID,
-			DisplayName: user.DisplayName,
-			Role:        user.Role,
-			ClientIP:    RealIP(r, m.cfg),
+			UserID:        user.ID,
+			FamilyID:      user.FamilyID,
+			DisplayName:   user.DisplayName,
+			Role:          user.Role,
+			CanInvite:     true,
+			CanEditFamily: true,
+			ClientIP:      RealIP(r, m.cfg),
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey, p)))
+	})
+}
+
+func (m *Manager) RequireAppAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := PrincipalFromContext(r.Context())
+		if !p.IsAdmin() {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			http.Error(w, `{"error":"需要家庭管理员权限"}`, http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (m *Manager) RequireAppCanInvite(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := PrincipalFromContext(r.Context())
+		if p == nil || (!p.IsAdmin() && !p.CanInvite) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			http.Error(w, `{"error":"您没有邀请新成员的权限，请联系家庭管理员开启"}`, http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

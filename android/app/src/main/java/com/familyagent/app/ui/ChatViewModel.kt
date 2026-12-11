@@ -1,6 +1,7 @@
 package com.familyagent.app.ui
 
 import android.app.Application
+import android.media.MediaPlayer
 import android.net.Uri
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -12,6 +13,10 @@ import com.familyagent.app.data.AppUpdateInfo
 import com.familyagent.app.data.AuthSession
 import com.familyagent.app.data.ChatMessageItem
 import com.familyagent.app.data.ConversationItem
+import com.familyagent.app.data.FamilyDeviceItem
+import com.familyagent.app.data.FamilyMemberItem
+import com.familyagent.app.data.InviteCodeItem
+import com.familyagent.app.data.LocalHistoryCache
 import com.familyagent.app.data.MediaAttachment
 import com.familyagent.app.data.MediaHelper
 import com.familyagent.app.data.SessionStore
@@ -20,14 +25,20 @@ import com.familyagent.app.data.SharedTripItem
 import com.familyagent.app.data.StreamEvent
 import com.familyagent.app.data.UserPreferences
 import com.familyagent.app.tools.ClientToolExecutor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.Instant
 import java.util.Locale
+import kotlin.coroutines.resume
 
 data class UiState(
     val session: AuthSession = AuthSession("", "", "", "", "", "", "member"),
@@ -37,6 +48,7 @@ data class UiState(
     val activeProvider: String = "",
     val activeModel: String = "",
     val serverVersion: String = "",
+    val cloudTtsEnabled: Boolean = false,
     val updateInfo: AppUpdateInfo? = null,
     val isCheckingUpdate: Boolean = false,
     val isDownloadingUpdate: Boolean = false,
@@ -59,7 +71,20 @@ data class UiState(
     val errorToast: String? = null,
     val memories: List<SharedMemoryItem> = emptyList(),
     val trips: List<SharedTripItem> = emptyList(),
-    val isSpeaking: Boolean = false
+    val invites: List<InviteCodeItem> = emptyList(),
+    val familyMembers: List<FamilyMemberItem> = emptyList(),
+    val familyDevices: List<FamilyDeviceItem> = emptyList(),
+    val latestInvite: InviteCodeItem? = null,
+    val isMemberAdminBusy: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val sharedDraftText: String = "",
+    val historySearchQuery: String = ""
+)
+
+private data class CloudSpeechTask(
+    val text: String,
+    val isFinal: Boolean,
+    val onFinished: (() -> Unit)?
 )
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
@@ -67,12 +92,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val api = ApiClient(store)
     val mediaHelper = MediaHelper(app)
     val toolExecutor = ClientToolExecutor(app)
+    val localCache = LocalHistoryCache(app)
 
     private val _state = MutableStateFlow(
         UiState(
             session = store.load(),
             prefs = store.loadPrefs(),
-            regionMode = store.getRegionMode()
+            regionMode = store.getRegionMode(),
+            conversations = localCache.loadConversations()
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -83,6 +110,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var ttsReady = false
     private var onTtsIdleCallback: (() -> Unit)? = null
+    private val cloudSpeechQueue = ArrayDeque<CloudSpeechTask>()
+    private var cloudSpeechJob: Job? = null
+    private var mediaPlayer: MediaPlayer? = null
 
     init {
         initTts()
@@ -145,19 +175,35 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { f.delete() }
             }
         }
+        localCache.clearAll()
         return bytes / 1024L
     }
 
     fun speakText(text: String, flush: Boolean = true, isFinal: Boolean = false, onFinished: (() -> Unit)? = null) {
-        if (!ttsReady || text.isBlank()) {
-            if (isFinal) onFinished?.invoke()
-            return
-        }
         val clean = text
             .replace(Regex("[#*`>_~]"), "")
             .replace(Regex("\\[(.*?)]\\(.*?\\)"), "$1")
             .trim()
-        if (clean.isBlank()) {
+
+        if (_state.value.cloudTtsEnabled) {
+            if (flush) {
+                stopCloudSpeechOnly()
+                tts?.stop()
+            }
+            synchronized(cloudSpeechQueue) {
+                cloudSpeechQueue.addLast(CloudSpeechTask(clean, isFinal, onFinished))
+            }
+            if (cloudSpeechJob?.isActive != true) {
+                cloudSpeechJob = viewModelScope.launch { processCloudSpeechQueue() }
+            }
+            return
+        }
+
+        speakLocalTts(clean, flush, isFinal, onFinished)
+    }
+
+    private fun speakLocalTts(clean: String, flush: Boolean, isFinal: Boolean, onFinished: (() -> Unit)?) {
+        if (!ttsReady || clean.isBlank()) {
             if (isFinal) onFinished?.invoke()
             return
         }
@@ -170,8 +216,81 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         tts?.speak(clean, mode, null, uid)
     }
 
+    private suspend fun processCloudSpeechQueue() {
+        val cacheDir = getApplication<Application>().cacheDir
+        while (true) {
+            val task = synchronized(cloudSpeechQueue) {
+                if (cloudSpeechQueue.isEmpty()) null else cloudSpeechQueue.removeFirst()
+            } ?: break
+
+            val hasSpeakable = task.text.any { it.isLetterOrDigit() }
+            if (hasSpeakable) {
+                val mp3 = api.fetchCloudTtsAudio(cacheDir, task.text, _state.value.prefs.ttsSpeechRate)
+                if (mp3 != null) {
+                    playMp3Suspending(mp3)
+                    runCatching { mp3.delete() }
+                } else {
+                    // Graceful fallback to free system TTS if Cloud TTS fails or isn't reachable
+                    speakLocalTts(task.text, flush = false, isFinal = task.isFinal, onFinished = task.onFinished)
+                    if (task.isFinal) return
+                    continue
+                }
+            }
+            if (task.isFinal) {
+                _state.update { it.copy(isSpeaking = false) }
+                task.onFinished?.invoke()
+            }
+        }
+        _state.update { it.copy(isSpeaking = false) }
+    }
+
+    private suspend fun playMp3Suspending(file: File) = withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            val mp = MediaPlayer()
+            mediaPlayer = mp
+            try {
+                mp.setDataSource(file.absolutePath)
+                mp.setOnPreparedListener { player ->
+                    _state.update { it.copy(isSpeaking = true) }
+                    player.start()
+                }
+                mp.setOnCompletionListener { player ->
+                    runCatching { player.release() }
+                    if (mediaPlayer === player) mediaPlayer = null
+                    if (cont.isActive) cont.resume(Unit)
+                }
+                mp.setOnErrorListener { player, _, _ ->
+                    runCatching { player.release() }
+                    if (mediaPlayer === player) mediaPlayer = null
+                    if (cont.isActive) cont.resume(Unit)
+                    true
+                }
+                cont.invokeOnCancellation {
+                    runCatching { mp.stop() }
+                    runCatching { mp.release() }
+                    if (mediaPlayer === mp) mediaPlayer = null
+                }
+                mp.prepareAsync()
+            } catch (_: Exception) {
+                runCatching { mp.release() }
+                if (mediaPlayer === mp) mediaPlayer = null
+                if (cont.isActive) cont.resume(Unit)
+            }
+        }
+    }
+
+    private fun stopCloudSpeechOnly() {
+        synchronized(cloudSpeechQueue) { cloudSpeechQueue.clear() }
+        cloudSpeechJob?.cancel()
+        cloudSpeechJob = null
+        runCatching { mediaPlayer?.stop() }
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+    }
+
     fun stopSpeaking() {
         onTtsIdleCallback = null
+        stopCloudSpeechOnly()
         tts?.stop()
         _state.update { it.copy(isSpeaking = false) }
     }
@@ -198,6 +317,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun logout() {
         stopSpeaking()
         streamJob?.cancel()
+        localCache.clearAll()
         viewModelScope.launch {
             api.logout()
             _state.value = UiState(
@@ -214,13 +334,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess { me ->
                     val b = me.optJSONObject("budget")
                     val serverName = me.optString("display_name", "")
+                    val serverRole = me.optString("role", "").ifBlank { _state.value.session.role }
+                    val serverCanInvite = me.optBoolean("can_invite", serverRole == "admin")
+                    val serverCanEditFamily = me.optBoolean("can_edit_family", true)
                     if (serverName.isNotBlank()) store.updateDisplayName(serverName)
+                    store.updatePermissions(serverRole, serverCanInvite, serverCanEditFamily)
                     _state.update { st ->
                         st.copy(
-                            session = if (serverName.isNotBlank()) st.session.copy(displayName = serverName) else st.session,
+                            session = st.session.copy(
+                                displayName = if (serverName.isNotBlank()) serverName else st.session.displayName,
+                                role = serverRole,
+                                canInvite = serverCanInvite,
+                                canEditFamily = serverCanEditFamily
+                            ),
                             activeProvider = me.optString("active_provider", st.activeProvider),
                             activeModel = me.optString("active_model", st.activeModel),
                             serverVersion = me.optString("server_version", st.serverVersion),
+                            cloudTtsEnabled = me.optBoolean("cloud_tts_enabled", st.cloudTtsEnabled),
                             maxVideoSeconds = me.optInt("max_video_seconds", 20),
                             monthlyUsedUSD = b?.optDouble("monthly_used_usd", 0.0) ?: st.monthlyUsedUSD,
                             monthlyHardUSD = b?.optDouble("monthly_hard_usd", 0.0) ?: st.monthlyHardUSD
@@ -321,6 +451,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             runCatching { api.listConversations() }
                 .onSuccess { convs ->
+                    localCache.saveConversations(convs)
                     _state.update { st ->
                         val activeTitle = convs.firstOrNull { it.id == st.currentConvId }?.title
                             ?: if (st.currentConvId == null) "新对话" else st.currentConvTitle
@@ -330,25 +461,61 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setHistorySearchQuery(query: String) {
+        _state.update { it.copy(historySearchQuery = query) }
+    }
+
     fun selectConversation(convId: String) {
         streamJob?.cancel()
         val foundTitle = _state.value.conversations.firstOrNull { it.id == convId }?.title ?: "历史对话"
+        val cachedMsgs = localCache.loadMessages(convId)
         viewModelScope.launch {
             _state.update {
                 it.copy(
                     currentConvId = convId,
                     currentConvTitle = foundTitle,
+                    messages = cachedMsgs,
                     isStreaming = false,
-                    statusBanner = "加载历史记录中..."
+                    statusBanner = if (cachedMsgs.isEmpty()) "加载历史记录中..." else null
                 )
             }
             runCatching { api.listMessages(convId) }
-                .onSuccess { msgs ->
-                    _state.update { it.copy(messages = msgs, statusBanner = null) }
+                .onSuccess { serverMsgs ->
+                    val merged = mergeLocalMeta(serverMsgs, cachedMsgs)
+                    localCache.saveMessages(convId, merged)
+                    _state.update { it.copy(messages = merged, statusBanner = null) }
                 }
                 .onFailure { e ->
-                    _state.update { it.copy(statusBanner = null, errorToast = e.message) }
+                    _state.update {
+                        it.copy(
+                            statusBanner = null,
+                            errorToast = if (cachedMsgs.isNotEmpty()) "当前离线，已显示本地缓存记录" else e.message
+                        )
+                    }
                 }
+        }
+    }
+
+    private fun mergeLocalMeta(serverMsgs: List<ChatMessageItem>, localMsgs: List<ChatMessageItem>): List<ChatMessageItem> {
+        if (localMsgs.isEmpty()) return serverMsgs
+        val byId = localMsgs.associateBy { it.id }
+        val localThumbs = localMsgs.filter { it.role == "user" && it.localImagePath.isNotBlank() }
+        val localMems = localMsgs.filter { it.role == "assistant" && it.savedMemoryId.isNotBlank() }
+        return serverMsgs.map { sm ->
+            val direct = byId[sm.id]
+            val thumb = direct?.localImagePath?.takeIf { it.isNotBlank() }
+                ?: if (sm.role == "user" && sm.mediaSummary.contains("图片")) {
+                    localThumbs.firstOrNull { it.content == sm.content }?.localImagePath.orEmpty()
+                } else ""
+            val mem = direct?.takeIf { it.savedMemoryId.isNotBlank() }
+                ?: if (sm.role == "assistant") {
+                    localMems.firstOrNull { it.content == sm.content }
+                } else null
+            sm.copy(
+                localImagePath = thumb,
+                savedMemoryId = mem?.savedMemoryId.orEmpty(),
+                savedMemoryTitle = mem?.savedMemoryTitle.orEmpty()
+            )
         }
     }
 
@@ -432,6 +599,76 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun addDocumentUri(uri: Uri) {
+        viewModelScope.launch {
+            _state.update { it.copy(statusBanner = "正在准备文档附件...") }
+            runCatching { mediaHelper.prepareDocument(uri) }
+                .onSuccess { att ->
+                    _state.update { it.copy(pendingAttachments = it.pendingAttachments + att, statusBanner = null) }
+                }
+                .onFailure { e ->
+                    _state.update { it.copy(statusBanner = null, errorToast = e.message) }
+                }
+        }
+    }
+
+    fun handleIncomingShare(text: String?, streamUri: Uri?, mimeType: String?) {
+        if (!text.isNullOrBlank()) {
+            val draft = if (text.contains("http://") || text.contains("https://")) {
+                "请帮我读一下并总结这个链接内容：\n$text"
+            } else {
+                text
+            }
+            _state.update { it.copy(sharedDraftText = draft, errorToast = "已接收系统分享，可直接发送") }
+        }
+        if (streamUri != null) {
+            val mt = mimeType.orEmpty().lowercase()
+            when {
+                mt.startsWith("image/") -> addImageUri(streamUri)
+                mt.startsWith("video/") -> addVideoUri(streamUri)
+                else -> addDocumentUri(streamUri)
+            }
+        }
+    }
+
+    fun consumeSharedDraftText() {
+        _state.update { it.copy(sharedDraftText = "") }
+    }
+
+    fun undoSavedMemory(messageId: String, memoryId: String) {
+        if (memoryId.isBlank()) return
+        viewModelScope.launch {
+            runCatching { api.deleteMemory(memoryId) }
+                .onSuccess {
+                    _state.update { st ->
+                        val updatedMsgs = st.messages.map { m ->
+                            if (m.id == messageId) m.copy(savedMemoryId = "", savedMemoryTitle = "") else m
+                        }
+                        st.currentConvId?.let { cid -> localCache.saveMessages(cid, updatedMsgs) }
+                        st.copy(messages = updatedMsgs, errorToast = "已撤销该条自动记忆")
+                    }
+                    loadFamilyData()
+                }
+                .onFailure { e ->
+                    _state.update { it.copy(errorToast = "撤销记忆失败：${e.message}") }
+                }
+        }
+    }
+
+    fun regenerateAssistantMessage(assistantMessageId: String) {
+        if (_state.value.isStreaming) return
+        val msgs = _state.value.messages
+        val idx = msgs.indexOfFirst { it.id == assistantMessageId }
+        if (idx <= 0) return
+        val prevUser = msgs.subList(0, idx).lastOrNull { it.role == "user" } ?: return
+        val prompt = prevUser.content.trim()
+        if (prompt.isBlank() || prompt == "（发送了多媒体消息）") {
+            _state.update { it.copy(errorToast = "纯多媒体消息请重新上传附件后发送") }
+            return
+        }
+        sendMessage(prompt)
+    }
+
     fun removeAttachment(att: MediaAttachment) {
         att.file.delete()
         _state.update { it.copy(pendingAttachments = it.pendingAttachments - att) }
@@ -462,14 +699,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 it.mimeType.startsWith("image/") -> "📷 图片"
                 it.mimeType.startsWith("audio/") -> "🎤 语音"
                 it.mimeType.startsWith("video/") -> "🎬 短视频"
-                else -> "📎 文件"
+                it.mimeType == "application/pdf" || it.mimeType.startsWith("text/") -> "📄 ${it.displayName}"
+                else -> "📎 ${it.displayName}"
             }
         }
+        val firstImageThumb = attachments.firstOrNull { it.mimeType.startsWith("image/") }
+            ?.let { mediaHelper.savePersistentThumb(it.file) }
+            .orEmpty()
         val userBubble = ChatMessageItem(
             id = "local_u_${System.currentTimeMillis()}",
             role = "user",
             content = text.ifBlank { if (mediaLabel.isNotBlank()) "（发送了多媒体消息）" else "" },
-            mediaSummary = mediaLabel
+            mediaSummary = mediaLabel,
+            localImagePath = firstImageThumb
         )
         val assistantBubbleId = "local_a_${System.currentTimeMillis()}"
         val assistantBubble = ChatMessageItem(
@@ -478,6 +720,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             content = ""
         )
 
+        val wasNewConv = _state.value.currentConvId == null
         _state.update {
             it.copy(
                 messages = it.messages + userBubble + assistantBubble,
@@ -521,6 +764,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     is StreamEvent.BudgetWarning -> {
                         _state.update { it.copy(budgetWarning = ev.message) }
                     }
+                    is StreamEvent.MemorySaved -> {
+                        _state.update { st ->
+                            st.copy(
+                                messages = st.messages.map { m ->
+                                    if (m.id == assistantBubbleId) {
+                                        m.copy(savedMemoryId = ev.id, savedMemoryTitle = ev.title)
+                                    } else m
+                                }
+                            )
+                        }
+                    }
                     is StreamEvent.TextDelta -> {
                         fullReply.append(ev.text)
                         _state.update { st ->
@@ -551,9 +805,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     is StreamEvent.Done -> {
-                        _state.update {
-                            it.copy(
-                                currentConvId = ev.conversationId.ifBlank { it.currentConvId },
+                        val finalConvId = ev.conversationId.ifBlank { _state.value.currentConvId.orEmpty() }
+                        _state.update { st ->
+                            val updatedMsgs = st.messages.map { m ->
+                                if (m.id == assistantBubbleId && ev.model.isNotBlank()) m.copy(model = ev.model) else m
+                            }
+                            if (finalConvId.isNotBlank()) {
+                                localCache.saveMessages(finalConvId, updatedMsgs)
+                            }
+                            st.copy(
+                                currentConvId = finalConvId.ifBlank { st.currentConvId },
+                                messages = updatedMsgs,
                                 isStreaming = false,
                                 statusBanner = null
                             )
@@ -569,6 +831,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             speakText(fullReply.toString(), flush = true)
                         }
                         refreshAll()
+                        if (wasNewConv) {
+                            // Backend refines first-turn conversation title asynchronously; refresh once ready
+                            viewModelScope.launch {
+                                delay(2800)
+                                refreshConversations()
+                            }
+                        }
                     }
                     is StreamEvent.Error -> {
                         _state.update { st ->
@@ -655,7 +924,99 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // --- Mobile Member Permissions & Invites ---
+
+    fun loadMemberAdminData() {
+        val sess = _state.value.session
+        if (!sess.effectiveCanInvite) return
+        viewModelScope.launch {
+            _state.update { it.copy(isMemberAdminBusy = true) }
+            runCatching {
+                val invs = api.listFamilyInvites()
+                val mems = if (sess.isAdmin) api.listFamilyMembers() else emptyList()
+                val devs = if (sess.isAdmin) api.listFamilyDevices() else emptyList()
+                Triple(invs, mems, devs)
+            }.onSuccess { (invs, mems, devs) ->
+                _state.update {
+                    it.copy(
+                        isMemberAdminBusy = false,
+                        invites = invs,
+                        familyMembers = mems,
+                        familyDevices = devs
+                    )
+                }
+            }.onFailure { e ->
+                _state.update { it.copy(isMemberAdminBusy = false, errorToast = e.message) }
+            }
+        }
+    }
+
+    fun createFamilyInvite(displayNameHint: String, role: String, ttlMinutes: Int) {
+        viewModelScope.launch {
+            _state.update { it.copy(isMemberAdminBusy = true) }
+            runCatching { api.createFamilyInvite(displayNameHint, role, ttlMinutes) }
+                .onSuccess { inv ->
+                    _state.update {
+                        it.copy(
+                            isMemberAdminBusy = false,
+                            latestInvite = inv,
+                            errorToast = "已生成邀请码 ${inv.code}"
+                        )
+                    }
+                    loadMemberAdminData()
+                }
+                .onFailure { e ->
+                    _state.update { it.copy(isMemberAdminBusy = false, errorToast = e.message) }
+                }
+        }
+    }
+
+    fun revokeFamilyInvite(code: String) {
+        viewModelScope.launch {
+            runCatching { api.revokeFamilyInvite(code) }
+                .onSuccess {
+                    _state.update { st ->
+                        st.copy(
+                            latestInvite = if (st.latestInvite?.code == code) null else st.latestInvite,
+                            errorToast = "邀请码已撤销作废"
+                        )
+                    }
+                    loadMemberAdminData()
+                }
+                .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+        }
+    }
+
+    fun updateMemberPermissions(
+        userId: String,
+        role: String? = null,
+        canInvite: Boolean? = null,
+        canEditFamily: Boolean? = null,
+        disabled: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            runCatching { api.updateFamilyMemberPermissions(userId, role, canInvite, canEditFamily, disabled) }
+                .onSuccess {
+                    _state.update { it.copy(errorToast = "成员权限已更新并立即生效") }
+                    loadMemberAdminData()
+                }
+                .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+        }
+    }
+
+    fun revokeFamilyDevice(deviceId: String) {
+        viewModelScope.launch {
+            runCatching { api.revokeFamilyDevice(deviceId) }
+                .onSuccess {
+                    _state.update { it.copy(errorToast = "设备已秒级踢出") }
+                    loadMemberAdminData()
+                }
+                .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+        }
+    }
+
     override fun onCleared() {
+        stopCloudSpeechOnly()
         tts?.shutdown()
         super.onCleared()
     }

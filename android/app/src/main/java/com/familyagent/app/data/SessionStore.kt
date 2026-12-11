@@ -21,6 +21,8 @@ data class AuthSession(
     val userId: String,
     val displayName: String,
     val role: String,
+    val canInvite: Boolean = false,
+    val canEditFamily: Boolean = true,
     val mtlsP12Base64: String = "",
     val mtlsP12Password: String = ""
 ) {
@@ -29,6 +31,12 @@ data class AuthSession(
 
     val hasMtlsCert: Boolean
         get() = mtlsP12Base64.isNotBlank()
+
+    val isAdmin: Boolean
+        get() = role == "admin"
+
+    val effectiveCanInvite: Boolean
+        get() = isAdmin || canInvite
 }
 
 data class UserPreferences(
@@ -36,7 +44,8 @@ data class UserPreferences(
     val autoReadReply: Boolean = false,  // Auto TTS after assistant finishes
     val ttsSpeechRate: Float = 1.0f,     // 0.7f .. 1.5f
     val vadPauseMs: Long = 1400L,        // 1000L | 1400L | 2000L
-    val vadThreshold: Double = 950.0     // 650.0 (高灵敏) | 950.0 (中) | 1400.0 (低)
+    val vadThreshold: Double = 950.0,    // 650.0 (高灵敏) | 950.0 (中) | 1400.0 (低)
+    val careMode: Boolean = false        // Elder-friendly large-font voice-first home mode
 )
 
 class SessionStore(private val context: Context) {
@@ -52,6 +61,8 @@ class SessionStore(private val context: Context) {
             userId = prefs.getString("user_id", "") ?: "",
             displayName = prefs.getString("display_name", "") ?: "",
             role = prefs.getString("role", "member") ?: "member",
+            canInvite = prefs.getBoolean("can_invite", false),
+            canEditFamily = prefs.getBoolean("can_edit_family", true),
             mtlsP12Base64 = decrypt(prefs.getString("enc_p12_b64", "") ?: ""),
             mtlsP12Password = decrypt(prefs.getString("enc_p12_pass", "") ?: "")
         )
@@ -66,6 +77,8 @@ class SessionStore(private val context: Context) {
             .putString("user_id", session.userId)
             .putString("display_name", session.displayName)
             .putString("role", session.role)
+            .putBoolean("can_invite", session.canInvite)
+            .putBoolean("can_edit_family", session.canEditFamily)
             .putString("enc_p12_b64", encrypt(session.mtlsP12Base64))
             .putString("enc_p12_pass", encrypt(session.mtlsP12Password))
             .apply()
@@ -82,13 +95,22 @@ class SessionStore(private val context: Context) {
         prefs.edit().putString("display_name", name.trim()).apply()
     }
 
+    fun updatePermissions(role: String, canInvite: Boolean, canEditFamily: Boolean) {
+        prefs.edit()
+            .putString("role", role)
+            .putBoolean("can_invite", canInvite)
+            .putBoolean("can_edit_family", canEditFamily)
+            .apply()
+    }
+
     fun loadPrefs(): UserPreferences {
         return UserPreferences(
             fontScale = prefs.getFloat("pref_font_scale", 1.0f),
             autoReadReply = prefs.getBoolean("pref_auto_read", false),
             ttsSpeechRate = prefs.getFloat("pref_tts_rate", 1.0f),
             vadPauseMs = prefs.getLong("pref_vad_pause_ms", 1400L),
-            vadThreshold = prefs.getFloat("pref_vad_threshold", 950f).toDouble()
+            vadThreshold = prefs.getFloat("pref_vad_threshold", 950f).toDouble(),
+            careMode = prefs.getBoolean("pref_care_mode", false)
         )
     }
 
@@ -99,6 +121,7 @@ class SessionStore(private val context: Context) {
             .putFloat("pref_tts_rate", p.ttsSpeechRate)
             .putLong("pref_vad_pause_ms", p.vadPauseMs)
             .putFloat("pref_vad_threshold", p.vadThreshold.toFloat())
+            .putBoolean("pref_care_mode", p.careMode)
             .apply()
     }
 

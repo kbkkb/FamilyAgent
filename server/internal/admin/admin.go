@@ -114,12 +114,14 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/users", s.handleListUsers)
 			r.Post("/users/{id}/toggle", s.handleToggleUser)
+			r.Patch("/users/{id}/permissions", s.handleUpdateUserPermissions)
 
 			r.Get("/devices", s.handleListDevices)
 			r.Post("/devices/{id}/revoke", s.handleRevokeDevice)
 
 			r.Get("/invites", s.handleListInvites)
 			r.Post("/invites", s.handleCreateInvite)
+			r.Delete("/invites/{code}", s.handleRevokeInvite)
 
 			r.Get("/memories", s.handleListMemories)
 			r.Post("/memories", s.handleUpsertMemory)
@@ -676,16 +678,27 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"daily_budget_hard_usd":        s.store.GetSettingFloat(ctx, "daily_budget_hard_usd", s.cfg.DailyBudgetHardUSD),
 		"monthly_budget_soft_usd":      s.store.GetSettingFloat(ctx, "monthly_budget_soft_usd", s.cfg.MonthlyBudgetSoftUSD),
 		"monthly_budget_hard_usd":      s.store.GetSettingFloat(ctx, "monthly_budget_hard_usd", s.cfg.MonthlyBudgetHardUSD),
-		"tool_weather_enabled":         s.store.GetSettingBool(ctx, "tool_weather_enabled", true),
-		"tool_fx_rate_enabled":         s.store.GetSettingBool(ctx, "tool_fx_rate_enabled", true),
-		"tool_web_search_enabled":      s.store.GetSettingBool(ctx, "tool_web_search_enabled", true),
-		"tool_cn_12306_client_enabled": s.store.GetSettingBool(ctx, "tool_cn_12306_client_enabled", true),
-		"tool_cn_transit_enabled":      s.store.GetSettingBool(ctx, "tool_cn_transit_enabled", false),
-		"has_tavily_key":               s.store.GetSettingString(ctx, "search_tavily_api_key", "") != "",
-		"has_brave_key":                s.store.GetSettingString(ctx, "search_brave_api_key", "") != "",
-		"search_searxng_url":           s.store.GetSettingString(ctx, "search_searxng_url", ""),
+		"tool_weather_enabled":          s.store.GetSettingBool(ctx, "tool_weather_enabled", true),
+		"tool_fx_rate_enabled":          s.store.GetSettingBool(ctx, "tool_fx_rate_enabled", true),
+		"tool_web_search_enabled":       s.store.GetSettingBool(ctx, "tool_web_search_enabled", true),
+		"tool_webpage_reader_enabled":   s.store.GetSettingBool(ctx, "tool_webpage_reader_enabled", true),
+		"tool_memory_auto_save_enabled": s.store.GetSettingBool(ctx, "tool_memory_auto_save_enabled", true),
+		"tool_cn_12306_client_enabled":  s.store.GetSettingBool(ctx, "tool_cn_12306_client_enabled", true),
+		"tool_cn_transit_enabled":       s.store.GetSettingBool(ctx, "tool_cn_transit_enabled", false),
+		"tool_bus_dashboard_enabled":    s.store.GetSettingBool(ctx, "tool_bus_dashboard_enabled", true),
+		"has_tavily_key":                s.store.GetSettingString(ctx, "search_tavily_api_key", "") != "",
+		"has_brave_key":                 s.store.GetSettingString(ctx, "search_brave_api_key", "") != "",
+		"search_searxng_url":            s.store.GetSettingString(ctx, "search_searxng_url", ""),
 		"http_proxy_url":                s.store.GetSettingString(ctx, "http_proxy_url", ""),
 		"has_amap_web_api_key":          s.store.GetSettingString(ctx, "amap_web_api_key", s.cfg.AmapWebAPIKey) != "",
+		"transit_default_city":          s.store.GetSettingString(ctx, "transit_default_city", ""),
+		"transit_realtime_api_url":      s.store.GetSettingString(ctx, "transit_realtime_api_url", ""),
+		"has_transit_realtime_api_key":  s.store.GetSettingString(ctx, "transit_realtime_api_key", "") != "",
+		"tts_provider":                  s.store.GetSettingString(ctx, "tts_provider", "system"),
+		"tts_base_url":                  s.store.GetSettingString(ctx, "tts_base_url", ""),
+		"has_tts_api_key":               s.store.GetSettingString(ctx, "tts_api_key", "") != "",
+		"tts_model":                     s.store.GetSettingString(ctx, "tts_model", "tts-1"),
+		"tts_voice":                     s.store.GetSettingString(ctx, "tts_voice", "alloy"),
 		"profile_auto_summary_enabled":  s.store.GetSettingBool(ctx, "profile_auto_summary_enabled", true),
 		"profile_summary_interval_msgs": s.store.GetSettingInt(ctx, "profile_summary_interval_msgs", 6),
 	})
@@ -708,24 +721,37 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"daily_budget_hard_usd":        true,
 		"monthly_budget_soft_usd":      true,
 		"monthly_budget_hard_usd":      true,
-		"tool_weather_enabled":         true,
-		"tool_fx_rate_enabled":         true,
-		"tool_web_search_enabled":      true,
-		"tool_cn_12306_client_enabled": true,
-		"tool_cn_transit_enabled":      true,
-		"search_tavily_api_key":        true,
-		"search_brave_api_key":         true,
-		"search_searxng_url":           true,
+		"tool_weather_enabled":          true,
+		"tool_fx_rate_enabled":          true,
+		"tool_web_search_enabled":       true,
+		"tool_webpage_reader_enabled":   true,
+		"tool_memory_auto_save_enabled": true,
+		"tool_cn_12306_client_enabled":  true,
+		"tool_cn_transit_enabled":       true,
+		"tool_bus_dashboard_enabled":    true,
+		"search_tavily_api_key":         true,
+		"search_brave_api_key":          true,
+		"search_searxng_url":            true,
 		"http_proxy_url":                true,
 		"amap_web_api_key":              true,
+		"transit_default_city":          true,
+		"transit_realtime_api_url":      true,
+		"transit_realtime_api_key":      true,
+		"tts_provider":                  true,
+		"tts_base_url":                  true,
+		"tts_api_key":                   true,
+		"tts_model":                     true,
+		"tts_voice":                     true,
 		"profile_auto_summary_enabled":  true,
 		"profile_summary_interval_msgs": true,
 	}
 
 	secretKeys := map[string]bool{
-		"search_tavily_api_key": true,
-		"search_brave_api_key":  true,
-		"amap_web_api_key":      true,
+		"search_tavily_api_key":    true,
+		"search_brave_api_key":     true,
+		"amap_web_api_key":         true,
+		"tts_api_key":              true,
+		"transit_realtime_api_key": true,
 	}
 
 	for k, v := range req {
@@ -1000,11 +1026,74 @@ func (s *Server) handleToggleUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	target, err := s.store.GetUserByID(r.Context(), id)
+	if err != nil || target.FamilyID != p.FamilyID {
+		writeErr(w, http.StatusNotFound, "未找到该成员")
+		return
+	}
+	if target.Role == "admin" && !target.Disabled && req.Disabled {
+		if cnt, err := s.store.CountActiveAdmins(r.Context(), p.FamilyID); err == nil && cnt <= 1 {
+			writeErr(w, http.StatusBadRequest, "至少需要保留一位可用管理员")
+			return
+		}
+	}
 	if err := s.store.SetUserDisabled(r.Context(), id, req.Disabled); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"updated": true})
+}
+
+func (s *Server) handleUpdateUserPermissions(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	if id == p.UserID {
+		writeErr(w, http.StatusBadRequest, "不能修改当前登录管理员自己的角色或状态")
+		return
+	}
+	target, err := s.store.GetUserByID(r.Context(), id)
+	if err != nil || target.FamilyID != p.FamilyID {
+		writeErr(w, http.StatusNotFound, "未找到该成员")
+		return
+	}
+	var req struct {
+		Role          *string `json:"role"`
+		CanInvite     *bool   `json:"can_invite"`
+		CanEditFamily *bool   `json:"can_edit_family"`
+		Disabled      *bool   `json:"disabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	nextRole := target.Role
+	if req.Role != nil {
+		nextRole = strings.ToLower(strings.TrimSpace(*req.Role))
+	}
+	nextCanInvite := target.CanInvite
+	if req.CanInvite != nil {
+		nextCanInvite = *req.CanInvite
+	}
+	nextCanEdit := target.CanEditFamily
+	if req.CanEditFamily != nil {
+		nextCanEdit = *req.CanEditFamily
+	}
+	nextDisabled := target.Disabled
+	if req.Disabled != nil {
+		nextDisabled = *req.Disabled
+	}
+	if target.Role == "admin" && !target.Disabled && (nextRole != "admin" || nextDisabled) {
+		if cnt, err := s.store.CountActiveAdmins(r.Context(), p.FamilyID); err == nil && cnt <= 1 {
+			writeErr(w, http.StatusBadRequest, "至少需要保留一位可用管理员")
+			return
+		}
+	}
+	updated, err := s.store.UpdateUserPermissions(r.Context(), p.FamilyID, id, nextRole, nextCanInvite, nextCanEdit, nextDisabled)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
@@ -1021,9 +1110,10 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
 	id := chi.URLParam(r, "id")
-	if err := s.store.RevokeDevice(r.Context(), id); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if err := s.store.RevokeDeviceInFamily(r.Context(), p.FamilyID, id); err != nil {
+		writeErr(w, http.StatusBadRequest, "设备不存在或已吊销")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
@@ -1059,6 +1149,16 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, inv)
+}
+
+func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	code := chi.URLParam(r, "code")
+	if err := s.store.RevokeInviteCode(r.Context(), p.FamilyID, code, ""); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
 }
 
 func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {

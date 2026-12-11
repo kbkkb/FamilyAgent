@@ -432,6 +432,14 @@ func convertContentsToOpenAI(systemPrompt string, contents []Content) []map[stri
 							"format": fmtName,
 						},
 					})
+				} else if mime == "application/pdf" {
+					contentParts = append(contentParts, map[string]any{
+						"type": "file",
+						"file": map[string]any{
+							"filename":  "document.pdf",
+							"file_data": fmt.Sprintf("data:application/pdf;base64,%s", p.InlineData.Data),
+						},
+					})
 				}
 			}
 		}
