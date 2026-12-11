@@ -695,7 +695,15 @@ func (o *Orchestrator) execCloudTools(ctx context.Context, pt *pendingTurn, call
 					parts[idx] = Part{FunctionResponse: &FunctionResponse{ID: call.ID, Name: call.Name, Response: map[string]any{"error": err.Error()}}}
 					return
 				}
-				_ = o.store.RecordUsage(ctx, pt.FamilyID, pt.UserID, pt.ConversationID, imgRes.Model, 0, 0, imgRes.CostUSD)
+				_ = o.store.RecordUsageDetail(ctx, db.UsageRecord{
+					FamilyID:       pt.FamilyID,
+					UserID:         pt.UserID,
+					ConversationID: pt.ConversationID,
+					Kind:           "image",
+					ProviderName:   imgRes.Provider,
+					Model:          imgRes.Model,
+					EstimatedUSD:   imgRes.CostUSD,
+				})
 				meta := GeneratedImageMeta{
 					Kind:     "generated_image",
 					ID:       imgID,
@@ -805,7 +813,17 @@ func (o *Orchestrator) finishTurn(ctx context.Context, pt *pendingTurn, reply st
 	if err := o.store.AddMessage(ctx, msg); err != nil {
 		return err
 	}
-	_ = o.store.RecordUsage(ctx, pt.FamilyID, pt.UserID, pt.ConversationID, modelLabel, pt.PromptTokens, pt.OutputTokens, costUSD)
+	_ = o.store.RecordUsageDetail(ctx, db.UsageRecord{
+		FamilyID:       pt.FamilyID,
+		UserID:         pt.UserID,
+		ConversationID: pt.ConversationID,
+		Kind:           "chat",
+		ProviderName:   prov.Name,
+		Model:          modelLabel,
+		PromptTokens:   pt.PromptTokens,
+		OutputTokens:   pt.OutputTokens,
+		EstimatedUSD:   costUSD,
+	})
 
 	donePayload := map[string]any{
 		"conversation_id": pt.ConversationID,

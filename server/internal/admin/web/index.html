@@ -55,6 +55,10 @@
           <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
           仪表盘
         </button>
+        <button class="nav-item" data-tab="usage">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15v3"/><path d="M11 11v7"/><path d="M15 7v11"/><path d="M19 13v5"/></svg>
+          用量明细
+        </button>
       </div>
 
       <div class="nav-group">
@@ -168,6 +172,158 @@
               <thead><tr><th>成员</th><th class="col-r">请求</th><th class="col-r">Tokens</th><th class="col-r">费用</th></tr></thead>
               <tbody id="memberUsageBody"></tbody>
             </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1b. Usage Analytics & Per-Model Details -->
+    <section id="tab-usage" class="tab-view hidden">
+      <div class="page-head">
+        <div>
+          <h2 class="page-title">模型用量明细</h2>
+          <p class="page-sub">按日期范围、模型、调用类型与使用者精确查询消耗明细，支持一键导出 CSV</p>
+        </div>
+        <div class="row">
+          <button onclick="exportUsageCSV()">导出 CSV</button>
+          <button class="pri" onclick="loadUsageTab(0)">刷新查询</button>
+        </div>
+      </div>
+
+      <div class="card stack" style="margin-bottom:16px">
+        <div class="between" style="flex-wrap:wrap;gap:8px">
+          <div id="usgPresetBar" class="preset-list">
+            <button type="button" class="preset-chip" data-range="today" onclick="applyUsageRange('today')">今日</button>
+            <button type="button" class="preset-chip" data-range="yesterday" onclick="applyUsageRange('yesterday')">昨日</button>
+            <button type="button" class="preset-chip" data-range="7d" onclick="applyUsageRange('7d')">近 7 天</button>
+            <button type="button" class="preset-chip active" data-range="month" onclick="applyUsageRange('month')">本月</button>
+            <button type="button" class="preset-chip" data-range="30d" onclick="applyUsageRange('30d')">近 30 天</button>
+            <button type="button" class="preset-chip" data-range="all" onclick="applyUsageRange('all')">全部</button>
+          </div>
+          <button type="button" class="ghost sm" onclick="resetUsageFilters()">重置筛选</button>
+        </div>
+        <div class="usage-filter-grid">
+          <div class="field">
+            <label for="usgFrom">开始日期</label>
+            <input id="usgFrom" type="date" onchange="onUsageDateManual()" />
+          </div>
+          <div class="field">
+            <label for="usgTo">结束日期</label>
+            <input id="usgTo" type="date" onchange="onUsageDateManual()" />
+          </div>
+          <div class="field">
+            <label for="usgUser">使用者</label>
+            <select id="usgUser" onchange="loadUsageTab(0)">
+              <option value="">全部成员</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="usgModel">模型</label>
+            <select id="usgModel" onchange="loadUsageTab(0)">
+              <option value="">全部模型</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="usgKind">类型</label>
+            <select id="usgKind" onchange="loadUsageTab(0)">
+              <option value="">全部类型</option>
+              <option value="chat">对话</option>
+              <option value="image">图像生成</option>
+              <option value="tts">语音合成</option>
+              <option value="profile">习惯画像</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="usgQuery">关键词</label>
+            <div class="row-nowrap" style="gap:6px">
+              <input id="usgQuery" placeholder="模型 / 通道 / 会话…" onkeydown="if(event.key==='Enter')loadUsageTab(0)" />
+              <button class="pri sm" onclick="loadUsageTab(0)">查询</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="usageKpis" class="kpi-grid"></div>
+
+      <div class="usage-split section-gap">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">各模型消耗汇总</h3>
+              <div class="card-sub">点击任意模型行可快速筛选下方明细流水</div>
+            </div>
+            <span id="usgModelCount" class="muted-sm num"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr><th>模型 / 通道</th><th>类型</th><th class="col-r">次数</th><th class="col-r">消耗量</th><th class="col-r">费用 / 占比</th></tr></thead>
+              <tbody id="usageByModelBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">按使用者分布</h3>
+                <div class="card-sub">点击成员可切换查看该成员的调用流水</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data">
+                <thead><tr><th>使用者</th><th class="col-r">次数</th><th class="col-r">Tokens (入/出)</th><th class="col-r">费用</th></tr></thead>
+                <tbody id="usageByUserBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">按日消耗明细</h3>
+                <div class="card-sub">按当前浏览器本地日期聚合</div>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:240px;overflow-y:auto">
+              <table class="data">
+                <thead><tr><th>日期</th><th class="col-r">次数</th><th class="col-r">Tokens (入/出)</th><th class="col-r">费用</th></tr></thead>
+                <tbody id="usageByDayBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card section-gap">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">精确调用流水</h3>
+            <div class="card-sub">精确区分日期时间（本地时区）、使用者、调用类型、实际模型、Token/字符数及费用</div>
+          </div>
+          <span id="usageLogMeta" class="muted-sm num"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>日期时间</th>
+                <th>使用者</th>
+                <th>类型</th>
+                <th>模型 / 通道</th>
+                <th class="col-r">输入 / 输出</th>
+                <th class="col-r">费用 (USD)</th>
+                <th>所属会话</th>
+              </tr>
+            </thead>
+            <tbody id="usageLogBody"></tbody>
+          </table>
+        </div>
+        <div class="between" style="margin-top:12px">
+          <span id="usagePageInfo" class="muted-sm num"></span>
+          <div class="row">
+            <button id="usgPrevBtn" class="sm" onclick="pageUsageLogs(-1)">上一页</button>
+            <button id="usgNextBtn" class="sm" onclick="pageUsageLogs(1)">下一页</button>
           </div>
         </div>
       </div>
@@ -438,7 +594,10 @@
           <h2 class="page-title">费用与预算</h2>
           <p class="page-sub">按日与按月限制估算开销，触达硬熔断将自动暂停调用以保护额度</p>
         </div>
-        <button class="pri" onclick="saveBudgetSection()">保存预算</button>
+        <div class="row">
+          <button onclick="switchTab('usage')">查看模型用量明细 →</button>
+          <button class="pri" onclick="saveBudgetSection()">保存预算</button>
+        </div>
       </div>
       <div id="budgetLiveGrid" class="form-grid cols-2"></div>
       <div class="card section-gap">

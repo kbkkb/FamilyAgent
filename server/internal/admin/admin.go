@@ -1,8 +1,10 @@
 package admin
 
 import (
+	"bytes"
 	"embed"
 	"encoding/base64"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -87,6 +89,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/totp/disable", s.handleTOTPDisable)
 
 			r.Get("/dashboard", s.handleDashboard)
+			r.Get("/usage", s.handleUsageReport)
+			r.Get("/usage/export.csv", s.handleExportUsageCSV)
 
 			// Multi-provider & multi-key priority failover management (chat / tts / image)
 			r.Get("/providers", s.handleListProviders)
@@ -811,6 +815,17 @@ func (s *Server) handleTTSPreview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	if p := auth.PrincipalFromContext(r.Context()); p != nil && res.Model != "" {
+		_ = s.store.RecordUsageDetail(r.Context(), db.UsageRecord{
+			FamilyID:     p.FamilyID,
+			UserID:       p.UserID,
+			Kind:         "tts",
+			ProviderName: res.Provider,
+			Model:        res.Model,
+			PromptTokens: res.Chars,
+			EstimatedUSD: res.CostUSD,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"mime_type":    res.MIMEType,
@@ -840,7 +855,14 @@ func (s *Server) handleImagePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p := auth.PrincipalFromContext(r.Context()); p != nil && res.Model != "" {
-		_ = s.store.RecordUsage(r.Context(), p.FamilyID, p.UserID, "", res.Model, 0, 0, res.CostUSD)
+		_ = s.store.RecordUsageDetail(r.Context(), db.UsageRecord{
+			FamilyID:     p.FamilyID,
+			UserID:       p.UserID,
+			Kind:         "image",
+			ProviderName: res.Provider,
+			Model:        res.Model,
+			EstimatedUSD: res.CostUSD,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
@@ -1723,6 +1745,116 @@ func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) parseAdminUsageFilter(r *http.Request, familyID string, defaultLimit, maxLimit int) db.UsageQueryFilter {
+	q := r.URL.Query()
+	tzOffset, _ := strconv.Atoi(strings.TrimSpace(q.Get("tz_offset_min")))
+	if tzOffset < -720 || tzOffset > 840 {
+		tzOffset = 0
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+	offset, _ := strconv.Atoi(strings.TrimSpace(q.Get("offset")))
+	if offset < 0 {
+		offset = 0
+	}
+	fromUTC, toUTC := db.ParseUsageDateRange(q.Get("from"), q.Get("to"), tzOffset)
+	return db.UsageQueryFilter{
+		FamilyID:    familyID,
+		UserID:      strings.TrimSpace(q.Get("user_id")),
+		Model:       strings.TrimSpace(q.Get("model")),
+		Kind:        strings.TrimSpace(q.Get("kind")),
+		Keyword:     strings.TrimSpace(q.Get("q")),
+		FromUTC:     fromUTC,
+		ToUTC:       toUTC,
+		TZOffsetMin: tzOffset,
+		Limit:       limit,
+		Offset:      offset,
+	}
+}
+
+func (s *Server) handleUsageReport(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	filter := s.parseAdminUsageFilter(r, p.FamilyID, 50, 200)
+	report, err := s.store.QueryUsageReport(r.Context(), filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	users, _ := s.store.ListUsersByFamily(r.Context(), p.FamilyID)
+	if users == nil {
+		users = []db.User{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"totals":           report.Totals,
+		"by_model":         report.ByModel,
+		"by_user":          report.ByUser,
+		"by_day":           report.ByDay,
+		"available_models": report.AvailableModels,
+		"items":            report.Items,
+		"total_count":      report.TotalCount,
+		"limit":            report.Limit,
+		"offset":           report.Offset,
+		"users":            users,
+	})
+}
+
+func (s *Server) handleExportUsageCSV(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	filter := s.parseAdminUsageFilter(r, p.FamilyID, 10000, 10000)
+	filter.Offset = 0
+	report, err := s.store.QueryUsageReport(r.Context(), filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	loc := time.FixedZone("client", filter.TZOffsetMin*60)
+	var buf bytes.Buffer
+	// UTF-8 BOM so Excel opens Chinese characters cleanly without garbling.
+	buf.Write([]byte{0xEF, 0xBB, 0xBF})
+	cw := csv.NewWriter(&buf)
+	_ = cw.Write([]string{"时间", "使用者", "类型", "通道", "模型", "输入Tokens/字符", "输出Tokens", "估算费用(USD)", "所属会话"})
+	kindLabel := func(k string) string {
+		switch k {
+		case "image":
+			return "图像生成"
+		case "tts":
+			return "语音合成"
+		case "profile":
+			return "画像总结"
+		default:
+			return "对话"
+		}
+	}
+	for _, it := range report.Items {
+		ts := it.CreatedAt
+		if parsed, err := time.Parse(time.RFC3339, it.CreatedAt); err == nil {
+			ts = parsed.In(loc).Format("2006-01-02 15:04:05")
+		}
+		_ = cw.Write([]string{
+			ts,
+			it.UserDisplayName,
+			kindLabel(it.Kind),
+			it.ProviderName,
+			it.Model,
+			strconv.Itoa(it.PromptTokens),
+			strconv.Itoa(it.OutputTokens),
+			fmt.Sprintf("%.6f", it.EstimatedUSD),
+			it.ConversationTitle,
+		})
+	}
+	cw.Flush()
+	fname := fmt.Sprintf("familyagent-usage-%s.csv", time.Now().In(loc).Format("20060102-1504"))
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func decodeJSON(r *http.Request, dst any) error {

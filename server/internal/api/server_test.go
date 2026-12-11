@@ -1236,4 +1236,52 @@ func TestMobileAdminInvitesAndPermissionGuardrails(t *testing.T) {
 	if _, _, err := gemini.ResolveGeneratedImagePath(srv.cfg.DataDir, fam.ID, inflightImgID); err != nil {
 		t.Fatalf("in-flight image %s must NOT be removed: %v", inflightImgID, err)
 	}
+
+	// 10. App /api/v1/usage: admin can inspect whole family, regular member is strictly isolated to self
+	mem2Inv, err := store.CreateInviteCode(ctx, fam.ID, "孩子", "member", primaryAdmin.ID, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childAuthResp := doReq(http.MethodPost, "/api/v1/auth/redeem", "", fmt.Sprintf(`{"invite_code":%q,"device_name":"ChildPhone","device_fingerprint":"fp-child"}`, mem2Inv.Code))
+	var childAuth struct {
+		AccessToken string  `json:"access_token"`
+		User        db.User `json:"user"`
+	}
+	_ = json.NewDecoder(childAuthResp.Body).Decode(&childAuth)
+	_ = childAuthResp.Body.Close()
+
+	_ = store.RecordUsageDetail(ctx, db.UsageRecord{
+		FamilyID: fam.ID, UserID: admUID, Kind: "chat", ProviderName: "Gemini", Model: "gemini-2.5-pro",
+		PromptTokens: 2000, OutputTokens: 500, EstimatedUSD: 0.0075,
+	})
+	_ = store.RecordUsageDetail(ctx, db.UsageRecord{
+		FamilyID: fam.ID, UserID: childAuth.User.ID, Kind: "chat", ProviderName: "Gemini", Model: "gemini-2.5-flash",
+		PromptTokens: 300, OutputTokens: 100, EstimatedUSD: 0.00034,
+	})
+
+	// Regular member attempting to query admin's user_id must only see own records
+	childUsageResp := doReq(http.MethodGet, "/api/v1/usage?user_id="+admUID, childAuth.AccessToken, "")
+	var childUsage struct {
+		CanViewAll bool                 `json:"can_view_all"`
+		Totals     db.UsageTotals       `json:"totals"`
+		Items      []db.UsageLogEntry   `json:"items"`
+	}
+	_ = json.NewDecoder(childUsageResp.Body).Decode(&childUsage)
+	_ = childUsageResp.Body.Close()
+	if childUsageResp.StatusCode != http.StatusOK || childUsage.CanViewAll || childUsage.Totals.Requests != 1 || childUsage.Items[0].Model != "gemini-2.5-flash" {
+		t.Fatalf("expected non-admin member to see only own 1 usage record, got status=%d body=%+v", childUsageResp.StatusCode, childUsage)
+	}
+
+	// Admin can see whole family + filter by model
+	admUsageResp := doReq(http.MethodGet, "/api/v1/usage?model=gemini-2.5-pro", admTok, "")
+	var admUsage struct {
+		CanViewAll bool               `json:"can_view_all"`
+		Totals     db.UsageTotals     `json:"totals"`
+		Items      []db.UsageLogEntry `json:"items"`
+	}
+	_ = json.NewDecoder(admUsageResp.Body).Decode(&admUsage)
+	_ = admUsageResp.Body.Close()
+	if admUsageResp.StatusCode != http.StatusOK || !admUsage.CanViewAll || admUsage.Totals.Requests != 1 || admUsage.Items[0].UserID != admUID {
+		t.Fatalf("expected admin model-filtered usage to return 1 pro record, got status=%d body=%+v", admUsageResp.StatusCode, admUsage)
+	}
 }

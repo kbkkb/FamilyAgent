@@ -221,6 +221,79 @@ data class FamilyDeviceItem(
     val revokedAt: String
 )
 
+data class UsageTotalsData(
+    val requests: Int = 0,
+    val promptTokens: Long = 0L,
+    val outputTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val imageRequests: Int = 0,
+    val ttsChars: Long = 0L,
+    val estimatedUsd: Double = 0.0
+)
+
+data class ModelUsageBreakdownItem(
+    val model: String,
+    val kind: String,
+    val providerName: String,
+    val requests: Int,
+    val promptTokens: Long,
+    val outputTokens: Long,
+    val estimatedUsd: Double,
+    val lastUsedAt: String
+)
+
+data class MemberUsageItem(
+    val userId: String,
+    val displayName: String,
+    val requests: Int,
+    val promptTokens: Long,
+    val outputTokens: Long,
+    val estimatedUsd: Double
+)
+
+data class DailyUsageItem(
+    val day: String,
+    val requests: Int,
+    val promptTokens: Long,
+    val outputTokens: Long,
+    val estimatedUsd: Double
+)
+
+data class UsageLogEntryItem(
+    val id: Long,
+    val createdAt: String,
+    val userId: String,
+    val userDisplayName: String,
+    val conversationId: String,
+    val conversationTitle: String,
+    val kind: String,
+    val providerName: String,
+    val model: String,
+    val promptTokens: Int,
+    val outputTokens: Int,
+    val estimatedUsd: Double
+)
+
+data class UsageMemberOption(
+    val id: String,
+    val displayName: String,
+    val role: String
+)
+
+data class UsageReportResponse(
+    val canViewAll: Boolean = false,
+    val members: List<UsageMemberOption> = emptyList(),
+    val totals: UsageTotalsData = UsageTotalsData(),
+    val byModel: List<ModelUsageBreakdownItem> = emptyList(),
+    val byUser: List<MemberUsageItem> = emptyList(),
+    val byDay: List<DailyUsageItem> = emptyList(),
+    val availableModels: List<String> = emptyList(),
+    val items: List<UsageLogEntryItem> = emptyList(),
+    val totalCount: Int = 0,
+    val limit: Int = 40,
+    val offset: Int = 0
+)
+
 data class MediaAttachment(
     val file: File,
     val mimeType: String,
@@ -1314,5 +1387,111 @@ class ApiClient(private val store: SessionStore) {
 
     suspend fun deleteTransitFavorite(id: String) = withContext(Dispatchers.IO) {
         authedJsonRequest("DELETE", "/api/v1/transit/favorites/$id", null)
+    }
+
+    suspend fun fetchUsageReport(
+        fromDate: String = "",
+        toDate: String = "",
+        userId: String = "",
+        model: String = "",
+        kind: String = "",
+        tzOffsetMin: Int = 0,
+        limit: Int = 40,
+        offset: Int = 0
+    ): UsageReportResponse = withContext(Dispatchers.IO) {
+        val qs = buildString {
+            append("/api/v1/usage?tz_offset_min=").append(tzOffsetMin)
+            append("&limit=").append(limit)
+            append("&offset=").append(offset)
+            if (fromDate.isNotBlank()) append("&from=").append(enc(fromDate))
+            if (toDate.isNotBlank()) append("&to=").append(enc(toDate))
+            if (userId.isNotBlank()) append("&user_id=").append(enc(userId))
+            if (model.isNotBlank()) append("&model=").append(enc(model))
+            if (kind.isNotBlank()) append("&kind=").append(enc(kind))
+        }
+        val obj = authedJsonRequest("GET", qs, null)
+        val tObj = obj.optJSONObject("totals") ?: JSONObject()
+        val mArr = obj.optJSONArray("members") ?: JSONArray()
+        val bmArr = obj.optJSONArray("by_model") ?: JSONArray()
+        val buArr = obj.optJSONArray("by_user") ?: JSONArray()
+        val bdArr = obj.optJSONArray("by_day") ?: JSONArray()
+        val amArr = obj.optJSONArray("available_models") ?: JSONArray()
+        val iArr = obj.optJSONArray("items") ?: JSONArray()
+
+        UsageReportResponse(
+            canViewAll = obj.optBoolean("can_view_all", false),
+            members = List(mArr.length()) { i ->
+                val x = mArr.getJSONObject(i)
+                UsageMemberOption(
+                    id = x.optString("id"),
+                    displayName = x.optString("display_name"),
+                    role = x.optString("role", "member")
+                )
+            },
+            totals = UsageTotalsData(
+                requests = tObj.optInt("requests", 0),
+                promptTokens = tObj.optLong("prompt_tokens", 0L),
+                outputTokens = tObj.optLong("output_tokens", 0L),
+                totalTokens = tObj.optLong("total_tokens", 0L),
+                imageRequests = tObj.optInt("image_requests", 0),
+                ttsChars = tObj.optLong("tts_chars", 0L),
+                estimatedUsd = tObj.optDouble("estimated_usd", 0.0)
+            ),
+            byModel = List(bmArr.length()) { i ->
+                val x = bmArr.getJSONObject(i)
+                ModelUsageBreakdownItem(
+                    model = x.optString("model"),
+                    kind = x.optString("kind", "chat"),
+                    providerName = x.optString("provider_name"),
+                    requests = x.optInt("requests", 0),
+                    promptTokens = x.optLong("prompt_tokens", 0L),
+                    outputTokens = x.optLong("output_tokens", 0L),
+                    estimatedUsd = x.optDouble("estimated_usd", 0.0),
+                    lastUsedAt = x.optString("last_used_at")
+                )
+            },
+            byUser = List(buArr.length()) { i ->
+                val x = buArr.getJSONObject(i)
+                MemberUsageItem(
+                    userId = x.optString("user_id"),
+                    displayName = x.optString("display_name"),
+                    requests = x.optInt("requests", 0),
+                    promptTokens = x.optLong("prompt_tokens", 0L),
+                    outputTokens = x.optLong("output_tokens", 0L),
+                    estimatedUsd = x.optDouble("estimated_usd", 0.0)
+                )
+            },
+            byDay = List(bdArr.length()) { i ->
+                val x = bdArr.getJSONObject(i)
+                DailyUsageItem(
+                    day = x.optString("day"),
+                    requests = x.optInt("requests", 0),
+                    promptTokens = x.optLong("prompt_tokens", 0L),
+                    outputTokens = x.optLong("output_tokens", 0L),
+                    estimatedUsd = x.optDouble("estimated_usd", 0.0)
+                )
+            },
+            availableModels = List(amArr.length()) { i -> amArr.optString(i) }.filter { it.isNotBlank() },
+            items = List(iArr.length()) { i ->
+                val x = iArr.getJSONObject(i)
+                UsageLogEntryItem(
+                    id = x.optLong("id", 0L),
+                    createdAt = x.optString("created_at"),
+                    userId = x.optString("user_id"),
+                    userDisplayName = x.optString("user_display_name"),
+                    conversationId = x.optString("conversation_id"),
+                    conversationTitle = x.optString("conversation_title"),
+                    kind = x.optString("kind", "chat"),
+                    providerName = x.optString("provider_name"),
+                    model = x.optString("model"),
+                    promptTokens = x.optInt("prompt_tokens", 0),
+                    outputTokens = x.optInt("output_tokens", 0),
+                    estimatedUsd = x.optDouble("estimated_usd", 0.0)
+                )
+            },
+            totalCount = obj.optInt("total_count", 0),
+            limit = obj.optInt("limit", limit),
+            offset = obj.optInt("offset", offset)
+        )
     }
 }

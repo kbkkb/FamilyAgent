@@ -94,6 +94,7 @@ func (s *Server) Router() http.Handler {
 
 			// Proactive trip + weather reminders, Cloud TTS failover proxy & generated image assets
 			r.Get("/reminders/upcoming", s.handleUpcomingReminders)
+			r.Get("/usage", s.handleAppUsageReport)
 			r.Post("/tts", s.handleCloudTTS)
 			r.Get("/generated/{id}", s.handleGetGeneratedImage)
 
@@ -456,13 +457,87 @@ func (s *Server) handleCloudTTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p != nil && res.Model != "" {
-		_ = s.store.RecordUsage(ctx, p.FamilyID, p.UserID, "", "tts:"+res.Model, res.Chars, 0, res.CostUSD)
+		_ = s.store.RecordUsageDetail(ctx, db.UsageRecord{
+			FamilyID:     p.FamilyID,
+			UserID:       p.UserID,
+			Kind:         "tts",
+			ProviderName: res.Provider,
+			Model:        res.Model,
+			PromptTokens: res.Chars,
+			EstimatedUSD: res.CostUSD,
+		})
 	}
 	w.Header().Set("Content-Type", res.MIMEType)
 	w.Header().Set("X-TTS-Provider", urlHeaderSafe(res.Provider))
 	w.Header().Set("X-TTS-Model", urlHeaderSafe(res.Model))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.Audio)
+}
+
+func (s *Server) handleAppUsageReport(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	q := r.URL.Query()
+	tzOffset, _ := strconv.Atoi(strings.TrimSpace(q.Get("tz_offset_min")))
+	if tzOffset < -720 || tzOffset > 840 {
+		tzOffset = 0
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 120 {
+		limit = 120
+	}
+	offset, _ := strconv.Atoi(strings.TrimSpace(q.Get("offset")))
+	if offset < 0 {
+		offset = 0
+	}
+	targetUserID := p.UserID
+	if p.IsAdmin() {
+		targetUserID = strings.TrimSpace(q.Get("user_id")) // empty = whole family
+	}
+	fromUTC, toUTC := db.ParseUsageDateRange(q.Get("from"), q.Get("to"), tzOffset)
+	report, err := s.store.QueryUsageReport(r.Context(), db.UsageQueryFilter{
+		FamilyID:    p.FamilyID,
+		UserID:      targetUserID,
+		Model:       strings.TrimSpace(q.Get("model")),
+		Kind:        strings.TrimSpace(q.Get("kind")),
+		Keyword:     strings.TrimSpace(q.Get("q")),
+		FromUTC:     fromUTC,
+		ToUTC:       toUTC,
+		TZOffsetMin: tzOffset,
+		Limit:       limit,
+		Offset:      offset,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	members := make([]map[string]string, 0)
+	if p.IsAdmin() {
+		if users, err := s.store.ListUsersByFamily(r.Context(), p.FamilyID); err == nil {
+			for _, u := range users {
+				members = append(members, map[string]string{
+					"id":           u.ID,
+					"display_name": u.DisplayName,
+					"role":         u.Role,
+				})
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"can_view_all":     p.IsAdmin(),
+		"members":          members,
+		"totals":           report.Totals,
+		"by_model":         report.ByModel,
+		"by_user":          report.ByUser,
+		"by_day":           report.ByDay,
+		"available_models": report.AvailableModels,
+		"items":            report.Items,
+		"total_count":      report.TotalCount,
+		"limit":            report.Limit,
+		"offset":           report.Offset,
+	})
 }
 
 func urlHeaderSafe(s string) string {

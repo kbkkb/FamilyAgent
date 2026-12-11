@@ -12,6 +12,11 @@ const state = {
   drawerModels: [], // [{ id, input_per_m, output_per_m, per_m_chars, per_image }]
   fetchedModels: [],
   playgroundOpen: { tts: false, image: false },
+  usageRange: 'month',
+  usageOffset: 0,
+  usageLimit: 50,
+  usageTotal: 0,
+  usageInited: false,
   updPollTimer: null,
   toastTimer: null
 };
@@ -218,6 +223,7 @@ function switchTab(tab) {
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.tab-view').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
   if (tab === 'dash') loadDashboard();
+  else if (tab === 'usage') initUsageTab();
   else if (tab === 'models') loadModelsView();
   else if (tab === 'prompts' || tab === 'tools') loadSettingsCache(true);
   else if (tab === 'budget') loadBudgetView();
@@ -304,7 +310,7 @@ async function loadDashboard() {
     const rows = d.usage_by_member || [];
     $('memberUsageBody').innerHTML = rows.length
       ? rows.map(m => `
-        <tr>
+        <tr class="clickable-row" onclick="jumpUsageForMember('${esc(m.user_id)}')">
           <td><strong>${esc(m.display_name)}</strong></td>
           <td class="col-r num">${m.requests}</td>
           <td class="col-r num muted">${m.prompt_tokens} / ${m.output_tokens}</td>
@@ -360,6 +366,291 @@ function renderDailyChart(items) {
       <text x="${padL}" y="${h - 4}" fill="#9ca3af" font-size="11">${firstLbl}</text>
       <text x="${w - padR}" y="${h - 4}" text-anchor="end" fill="#9ca3af" font-size="11">${lastLbl}</text>
     </svg>`;
+}
+
+// --- 1b. Usage Analytics & Per-Model Details ---
+function localDateInputValue(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function fmtLocalDateTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 19).replace('T', ' ');
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+}
+
+function fmtInt(n) {
+  return Number(n || 0).toLocaleString('en-US');
+}
+
+function usageKindBadge(kind) {
+  switch (kind) {
+    case 'image': return '<span class="badge warn">图像</span>';
+    case 'tts': return '<span class="badge ok">语音</span>';
+    case 'profile': return '<span class="badge">画像</span>';
+    default: return '<span class="badge accent">对话</span>';
+  }
+}
+
+function initUsageTab() {
+  if (!state.usageInited) {
+    state.usageInited = true;
+    applyUsageRange('month');
+    return;
+  }
+  loadUsageTab(state.usageOffset);
+}
+
+function setUsageRangeChipActive(range) {
+  state.usageRange = range;
+  document.querySelectorAll('#usgPresetBar .preset-chip').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.range === range);
+  });
+}
+
+function applyUsageRange(range) {
+  setUsageRangeChipActive(range);
+  const now = new Date();
+  let from = '';
+  let to = localDateInputValue(now);
+  if (range === 'today') {
+    from = to;
+  } else if (range === 'yesterday') {
+    const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    from = localDateInputValue(y);
+    to = from;
+  } else if (range === '7d') {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+    from = localDateInputValue(d);
+  } else if (range === 'month') {
+    const d = new Date(now.getFullYear(), now.getMonth(), 1);
+    from = localDateInputValue(d);
+  } else if (range === '30d') {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+    from = localDateInputValue(d);
+  } else if (range === 'all') {
+    from = '';
+    to = '';
+  }
+  $('usgFrom').value = from;
+  $('usgTo').value = to;
+  loadUsageTab(0);
+}
+
+function onUsageDateManual() {
+  setUsageRangeChipActive('');
+  loadUsageTab(0);
+}
+
+function resetUsageFilters() {
+  $('usgUser').value = '';
+  $('usgModel').value = '';
+  $('usgKind').value = '';
+  $('usgQuery').value = '';
+  applyUsageRange('month');
+}
+
+function buildUsageQueryString(includePaging = true) {
+  const params = new URLSearchParams();
+  const from = $('usgFrom').value.trim();
+  const to = $('usgTo').value.trim();
+  const uid = $('usgUser').value;
+  const model = $('usgModel').value;
+  const kind = $('usgKind').value;
+  const q = $('usgQuery').value.trim();
+  params.set('tz_offset_min', String(-new Date().getTimezoneOffset()));
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (uid) params.set('user_id', uid);
+  if (model) params.set('model', model);
+  if (kind) params.set('kind', kind);
+  if (q) params.set('q', q);
+  if (includePaging) {
+    params.set('limit', String(state.usageLimit));
+    params.set('offset', String(state.usageOffset));
+  }
+  return params.toString();
+}
+
+function jumpUsageForMember(uid) {
+  state.usageInited = true;
+  switchTab('usage');
+  setTimeout(() => {
+    if ($('usgUser')) $('usgUser').value = uid;
+    applyUsageRange('month');
+  }, 50);
+}
+
+function filterUsageByModel(model) {
+  $('usgModel').value = ($('usgModel').value === model) ? '' : model;
+  loadUsageTab(0);
+}
+
+function filterUsageByUser(uid) {
+  $('usgUser').value = ($('usgUser').value === uid) ? '' : uid;
+  loadUsageTab(0);
+}
+
+function jumpUsageConversation(convId) {
+  if (!convId) return;
+  switchTab('records');
+  setTimeout(() => loadMessages(convId), 180);
+}
+
+function pageUsageLogs(dir) {
+  const next = state.usageOffset + dir * state.usageLimit;
+  if (next < 0 || next >= state.usageTotal) return;
+  loadUsageTab(next);
+}
+
+function exportUsageCSV() {
+  const qs = buildUsageQueryString(false);
+  window.location.href = '/admin/api/usage/export.csv?' + qs;
+}
+
+async function loadUsageTab(offset = 0) {
+  state.usageOffset = Math.max(0, offset);
+  try {
+    const d = await api('/admin/api/usage?' + buildUsageQueryString(true));
+    state.usageTotal = Number(d.total_count || 0);
+
+    // Sync user dropdown while preserving current selection
+    const curUser = $('usgUser').value;
+    const users = d.users || [];
+    $('usgUser').innerHTML = '<option value="">全部成员</option>' +
+      users.map(u => `<option value="${esc(u.id)}">${esc(u.display_name)}${u.disabled ? '（已禁用）' : ''}</option>`).join('');
+    if (curUser) $('usgUser').value = curUser;
+
+    // Sync model dropdown while preserving current selection
+    const curModel = $('usgModel').value;
+    const models = d.available_models || [];
+    const modelOpts = curModel && !models.includes(curModel) ? [curModel, ...models] : models;
+    $('usgModel').innerHTML = '<option value="">全部模型</option>' +
+      modelOpts.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    if (curModel) $('usgModel').value = curModel;
+
+    // 1. KPI cards
+    const t = d.totals || {};
+    const byModel = d.by_model || [];
+    $('usageKpis').innerHTML = `
+      <div class="card kpi-card">
+        <div class="kpi-label">筛选期估算费用</div>
+        <div class="kpi-value num">${fmtUSD(t.estimated_usd, 4)}</div>
+        <div class="kpi-foot num">涉及 ${byModel.length} 个模型/类型</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">总调用次数</div>
+        <div class="kpi-value num">${fmtInt(t.requests)}</div>
+        <div class="kpi-foot num">${t.image_requests ? ('含图像生成 ' + fmtInt(t.image_requests) + ' 次') : '含对话/生图/语音/画像'}</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Token 消耗（入 / 出）</div>
+        <div class="kpi-value num" style="font-size:21px">${fmtInt(t.total_tokens)}</div>
+        <div class="kpi-foot num">输入 ${fmtInt(t.prompt_tokens)} · 输出 ${fmtInt(t.output_tokens)}</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">云端语音合成</div>
+        <div class="kpi-value num">${fmtInt(t.tts_chars)} <span class="muted" style="font-size:13px;font-weight:500">字</span></div>
+        <div class="kpi-foot">统计口径与筛选条件同步</div>
+      </div>`;
+
+    // 2. Per-model breakdown
+    const totalUsd = Number(t.estimated_usd || 0);
+    const totalReq = Number(t.requests || 0);
+    $('usgModelCount').textContent = `${byModel.length} 项`;
+    $('usageByModelBody').innerHTML = byModel.length
+      ? byModel.map(m => {
+          const share = totalUsd > 0 ? Math.min(100, (Number(m.estimated_usd || 0) / totalUsd) * 100)
+            : (totalReq > 0 ? Math.min(100, (Number(m.requests || 0) / totalReq) * 100) : 0);
+          const consumeText = m.kind === 'tts'
+            ? `${fmtInt(m.prompt_tokens)} 字符`
+            : (m.kind === 'image' ? `${fmtInt(m.requests)} 张` : `${fmtInt(m.prompt_tokens)} / ${fmtInt(m.output_tokens)}`);
+          return `
+            <tr class="clickable-row" onclick="filterUsageByModel('${esc(m.model)}')" title="点击筛选该模型明细">
+              <td>
+                <div class="mono" style="font-weight:600;font-size:12.5px">${esc(m.model)}</div>
+                ${m.provider_name ? `<div class="muted-sm">${esc(m.provider_name)}</div>` : ''}
+              </td>
+              <td>${usageKindBadge(m.kind)}</td>
+              <td class="col-r num">${fmtInt(m.requests)}</td>
+              <td class="col-r num muted">${consumeText}</td>
+              <td class="col-r num">
+                <div><strong>${fmtUSD(m.estimated_usd, 4)}</strong> <span class="muted-sm">(${share.toFixed(0)}%)</span></div>
+                <div class="share-bar"><i style="width:${share.toFixed(1)}%"></i></div>
+              </td>
+            </tr>`;
+        }).join('')
+      : '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前筛选条件下暂无模型消耗记录</td></tr>';
+
+    // 3. By user
+    const byUser = d.by_user || [];
+    $('usageByUserBody').innerHTML = byUser.length
+      ? byUser.map(u => `
+        <tr class="clickable-row" onclick="filterUsageByUser('${esc(u.user_id)}')" title="点击筛选该成员明细">
+          <td><strong>${esc(u.display_name)}</strong></td>
+          <td class="col-r num">${fmtInt(u.requests)}</td>
+          <td class="col-r num muted">${fmtInt(u.prompt_tokens)} / ${fmtInt(u.output_tokens)}</td>
+          <td class="col-r num"><strong>${fmtUSD(u.estimated_usd, 4)}</strong></td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" class="muted" style="text-align:center;padding:18px">暂无数据</td></tr>';
+
+    // 4. By day (reverse chronological for easy reading)
+    const byDay = (d.by_day || []).slice().reverse();
+    $('usageByDayBody').innerHTML = byDay.length
+      ? byDay.map(day => `
+        <tr>
+          <td class="num"><strong>${esc(day.day)}</strong></td>
+          <td class="col-r num">${fmtInt(day.requests)}</td>
+          <td class="col-r num muted">${fmtInt(day.prompt_tokens)} / ${fmtInt(day.output_tokens)}</td>
+          <td class="col-r num"><strong>${fmtUSD(day.estimated_usd, 4)}</strong></td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" class="muted" style="text-align:center;padding:18px">暂无按日数据</td></tr>';
+
+    // 5. Paginated detailed logs
+    const items = d.items || [];
+    $('usageLogMeta').textContent = `共 ${fmtInt(state.usageTotal)} 条记录`;
+    $('usageLogBody').innerHTML = items.length
+      ? items.map(it => {
+          const ioText = it.kind === 'tts'
+            ? `${fmtInt(it.prompt_tokens)} 字符`
+            : (it.kind === 'image' ? '1 张图' : `${fmtInt(it.prompt_tokens)} / ${fmtInt(it.output_tokens)}`);
+          const convCell = it.conversation_id
+            ? `<button class="ghost sm" style="padding:2px 6px;height:auto" onclick="jumpUsageConversation('${esc(it.conversation_id)}')">${esc((it.conversation_title || '查看会话').slice(0, 18))}</button>`
+            : '<span class="muted-sm">—</span>';
+          return `
+            <tr>
+              <td class="num" style="white-space:nowrap">${esc(fmtLocalDateTime(it.created_at))}</td>
+              <td><strong>${esc(it.user_display_name)}</strong></td>
+              <td>${usageKindBadge(it.kind)}</td>
+              <td>
+                <div class="mono" style="font-size:12.5px">${esc(it.model)}</div>
+                ${it.provider_name ? `<div class="muted-sm">${esc(it.provider_name)}</div>` : ''}
+              </td>
+              <td class="col-r num muted" style="white-space:nowrap">${ioText}</td>
+              <td class="col-r num"><strong>${fmtUSD(it.estimated_usd, 5)}</strong></td>
+              <td>${convCell}</td>
+            </tr>`;
+        }).join('')
+      : '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">暂无匹配的调用明细</td></tr>';
+
+    const curPage = Math.floor(state.usageOffset / state.usageLimit) + 1;
+    const totalPages = Math.max(1, Math.ceil(state.usageTotal / state.usageLimit));
+    $('usagePageInfo').textContent = `第 ${curPage} / ${totalPages} 页 · 每页 ${state.usageLimit} 条`;
+    $('usgPrevBtn').disabled = state.usageOffset <= 0;
+    $('usgNextBtn').disabled = state.usageOffset + state.usageLimit >= state.usageTotal;
+  } catch (e) {
+    toast('加载用量明细失败：' + e.message);
+  }
 }
 
 // --- 2. Unified Models & Routing ---

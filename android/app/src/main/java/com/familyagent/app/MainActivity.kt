@@ -22,11 +22,12 @@ import com.familyagent.app.ui.FamilyScreen
 import com.familyagent.app.ui.MemberAdminScreen
 import com.familyagent.app.ui.PairingScreen
 import com.familyagent.app.ui.SettingsScreen
+import com.familyagent.app.ui.UsageScreen
 import com.familyagent.app.ui.theme.FamilyAgentTheme
 import com.familyagent.app.voice.VoiceCallScreen
 
 private enum class AppPage {
-    CHAT, BUS, FAMILY, MEMBERS, SETTINGS, VOICE_CALL
+    CHAT, BUS, FAMILY, MEMBERS, SETTINGS, USAGE, VOICE_CALL
 }
 
 private data class IncomingSharePayload(
@@ -118,7 +119,12 @@ class MainActivity : ComponentActivity() {
                         AppPage.SETTINGS -> SettingsScreen(
                             vm = vm,
                             onOpenMembers = { page = AppPage.MEMBERS },
+                            onOpenUsage = { page = AppPage.USAGE },
                             onBack = { page = AppPage.CHAT }
+                        )
+                        AppPage.USAGE -> UsageScreen(
+                            vm = vm,
+                            onBack = { page = AppPage.SETTINGS }
                         )
                         AppPage.VOICE_CALL -> VoiceCallScreen(
                             vm = vm,

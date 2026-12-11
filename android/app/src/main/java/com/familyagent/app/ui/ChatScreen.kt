@@ -3,16 +3,11 @@ package com.familyagent.app.ui
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -30,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,7 +58,6 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DirectionsBus
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Groups
@@ -77,6 +72,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -107,6 +103,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -117,7 +114,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -129,8 +125,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.familyagent.app.data.ChatMessageItem
 import com.familyagent.app.data.ConversationItem
@@ -145,10 +139,8 @@ import com.familyagent.app.ui.theme.liquidFillBrush
 import com.familyagent.app.ui.theme.liquidRimBrush
 import com.familyagent.app.ui.theme.liquidSapphireBrush
 import com.familyagent.app.ui.theme.liquidTextFieldColors
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -177,7 +169,7 @@ fun ChatScreen(
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var pendingDeleteConv by remember { mutableStateOf<ConversationItem?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
-    var previewImagePath by remember { mutableStateOf<String?>(null) }
+    var imageViewerState by remember { mutableStateOf<Pair<List<ViewerImageItem>, Int>?>(null) }
     val cancelThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -588,7 +580,30 @@ fun ChatScreen(
                                         Toast.makeText(context, "已填入输入框，修改后可重新发送", Toast.LENGTH_SHORT).show()
                                     },
                                     onUndoMemory = { memId -> vm.undoSavedMemory(msg.id, memId) },
-                                    onPreviewImage = { path -> previewImagePath = path }
+                                    onPreviewImage = { tappedPath ->
+                                        val gallery = state.messages
+                                            .filter { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
+                                            .map { m ->
+                                                ViewerImageItem(
+                                                    path = m.localImagePath,
+                                                    title = if (m.role == "user") "我发送的图片" else "AI 生成图片"
+                                                )
+                                            }
+                                        val idx = gallery.indexOfFirst { it.path == tappedPath }
+                                        if (idx >= 0) {
+                                            imageViewerState = gallery to idx
+                                        } else {
+                                            imageViewerState = listOf(
+                                                ViewerImageItem(
+                                                    path = tappedPath,
+                                                    title = if (msg.role == "user") "我发送的图片" else "AI 生成图片"
+                                                )
+                                            ) to 0
+                                        }
+                                    },
+                                    onRetryLoadImage = { remotePath ->
+                                        vm.retryLoadGeneratedImage(msg.id, remotePath)
+                                    }
                                 )
                             }
                         }
@@ -597,16 +612,32 @@ fun ChatScreen(
                     if (state.pendingAttachments.isNotEmpty()) {
                         LazyRow(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            items(state.pendingAttachments) { att ->
-                                InputChip(
-                                    selected = true,
-                                    onClick = { vm.removeAttachment(att) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    label = { Text(att.displayName.take(18)) },
-                                    trailingIcon = { Icon(Icons.Default.Close, contentDescription = "移除", modifier = Modifier.size(16.dp)) }
-                                )
+                            items(state.pendingAttachments, key = { it.file.absolutePath }) { att ->
+                                if (att.mimeType.startsWith("image/")) {
+                                    PendingImageThumb(
+                                        filePath = att.file.absolutePath,
+                                        displayName = att.displayName,
+                                        onPreview = {
+                                            val imgs = state.pendingAttachments
+                                                .filter { it.mimeType.startsWith("image/") && it.file.exists() }
+                                                .map { ViewerImageItem(it.file.absolutePath, it.displayName) }
+                                            val idx = imgs.indexOfFirst { it.path == att.file.absolutePath }.coerceAtLeast(0)
+                                            if (imgs.isNotEmpty()) imageViewerState = imgs to idx
+                                        },
+                                        onRemove = { vm.removeAttachment(att) }
+                                    )
+                                } else {
+                                    InputChip(
+                                        selected = true,
+                                        onClick = { vm.removeAttachment(att) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        label = { Text(att.displayName.take(18)) },
+                                        trailingIcon = { Icon(Icons.Default.Close, contentDescription = "移除", modifier = Modifier.size(16.dp)) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -996,128 +1027,59 @@ fun ChatScreen(
         )
     }
 
-    previewImagePath?.let { imgPath ->
-        val bmp = remember(imgPath) {
-            runCatching {
-                val f = File(imgPath)
-                if (f.exists()) BitmapFactory.decodeFile(imgPath)?.asImageBitmap() else null
-            }.getOrNull()
-        }
-        Dialog(
-            onDismissRequest = { previewImagePath = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.90f))
-                    .clickable { previewImagePath = null },
-                contentAlignment = Alignment.Center
-            ) {
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp,
-                        contentDescription = "图片大图预览",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(16.dp)
-                    )
-                }
-                GlassCircleButton(
-                    onClick = { previewImagePath = null },
-                    dark = true,
-                    size = 44.dp,
-                    modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(20.dp)
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = "关闭预览", modifier = Modifier.size(22.dp))
-                }
-                if (bmp != null) {
-                    var savingToGallery by remember(imgPath) { mutableStateOf(false) }
-                    Button(
-                        onClick = {
-                            if (savingToGallery) return@Button
-                            savingToGallery = true
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    saveImageToGallery(context, imgPath)
-                                }
-                                savingToGallery = false
-                                Toast.makeText(
-                                    context,
-                                    result.fold(
-                                        onSuccess = { "已保存到相册（$it）" },
-                                        onFailure = { "保存失败：${it.message ?: "请检查存储权限"}" }
-                                    ),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        },
-                        enabled = !savingToGallery,
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White.copy(alpha = 0.22f),
-                            contentColor = Color.White
-                        ),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(bottom = 26.dp)
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (savingToGallery) "保存中…" else "保存到相册",
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-        }
+    imageViewerState?.let { (imgs, startIdx) ->
+        ImageViewerDialog(
+            images = imgs,
+            initialIndex = startIdx,
+            onDismiss = { imageViewerState = null }
+        )
     }
 }
 
-private fun saveImageToGallery(context: Context, imagePath: String): Result<String> = runCatching {
-    val src = File(imagePath)
-    if (!src.exists() || src.length() == 0L) error("原图文件不存在")
-    val ext = src.extension.lowercase().ifBlank { "png" }
-    val mimeType = when (ext) {
-        "jpg", "jpeg" -> "image/jpeg"
-        "webp" -> "image/webp"
-        else -> "image/png"
+@Composable
+private fun PendingImageThumb(
+    filePath: String,
+    displayName: String,
+    onPreview: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val thumb by produceState<DecodedImageInfo?>(initialValue = null, key1 = filePath) {
+        value = loadDecodedImageBitmap(filePath, maxDimensionPx = 240)
     }
-    val fileName = "FamilyAgent_${System.currentTimeMillis()}.$ext"
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FamilyAgent")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
+    Box(modifier = Modifier.size(62.dp)) {
+        val shape = RoundedCornerShape(14.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(shape)
+                .background(Color.White.copy(alpha = 0.72f))
+                .border(1.dp, liquidRimBrush(strong = true), shape)
+                .clickable(onClick = onPreview),
+            contentAlignment = Alignment.Center
+        ) {
+            if (thumb != null) {
+                Image(
+                    bitmap = thumb!!.bitmap,
+                    contentDescription = displayName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(Icons.Default.Image, contentDescription = displayName, tint = LiquidTokens.InkMuted, modifier = Modifier.size(22.dp))
+            }
         }
-        val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("无法写入系统相册")
-        try {
-            resolver.openOutputStream(uri)?.use { out ->
-                src.inputStream().use { inp -> inp.copyTo(out) }
-            } ?: error("无法打开输出流")
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-        } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
-            throw e
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(3.dp)
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(Color(0xB8101622))
+                .clickable(onClick = onRemove),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Close, contentDescription = "移除图片", tint = Color.White, modifier = Modifier.size(13.dp))
         }
-        "Pictures/FamilyAgent"
-    } else {
-        @Suppress("DEPRECATION")
-        val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "FamilyAgent")
-        val targetDir = if (pubDir.exists() || pubDir.mkdirs()) pubDir else {
-            File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "FamilyAgent").apply { mkdirs() }
-        }
-        val dest = File(targetDir, fileName)
-        src.copyTo(dest, overwrite = true)
-        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mimeType), null)
-        targetDir.name
     }
 }
 
@@ -1343,16 +1305,14 @@ private fun MessageBubble(
     onRegenerate: () -> Unit,
     onEditUser: () -> Unit,
     onUndoMemory: (String) -> Unit,
-    onPreviewImage: (String) -> Unit
+    onPreviewImage: (String) -> Unit,
+    onRetryLoadImage: (String) -> Unit
 ) {
     val isUser = msg.role == "user"
     val bodySp = (15.5f * fontScale).sp
-    val thumbBitmap = remember(msg.localImagePath) {
-        if (msg.localImagePath.isBlank()) null
-        else runCatching {
-            val f = File(msg.localImagePath)
-            if (f.exists()) BitmapFactory.decodeFile(msg.localImagePath)?.asImageBitmap() else null
-        }.getOrNull()
+    val thumbInfo by produceState<DecodedImageInfo?>(initialValue = null, key1 = msg.localImagePath) {
+        value = if (msg.localImagePath.isBlank()) null
+        else loadDecodedImageBitmap(msg.localImagePath, maxDimensionPx = 1080)
     }
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1393,24 +1353,94 @@ private fun MessageBubble(
                     )
                 }
             }
-            if (thumbBitmap != null) {
-                Image(
-                    bitmap = thumbBitmap,
-                    contentDescription = if (isUser) "已发送图片" else "AI 生成图片",
-                    contentScale = ContentScale.Crop,
+            if (thumbInfo != null) {
+                val img = thumbInfo!!
+                val ratio = if (img.origWidth > 0 && img.origHeight > 0) {
+                    (img.origWidth.toFloat() / img.origHeight.toFloat()).coerceIn(0.68f, 2.1f)
+                } else 1.25f
+                val imgShape = RoundedCornerShape(14.dp)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = if (isUser) 200.dp else 280.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .heightIn(max = if (isUser) 240.dp else 320.dp)
+                        .aspectRatio(ratio, matchHeightConstraintsFirst = false)
+                        .clip(imgShape)
+                        .background(if (isUser) Color.Black.copy(alpha = 0.14f) else Color(0x180F172A))
                         .clickable { onPreviewImage(msg.localImagePath) }
-                )
+                ) {
+                    Image(
+                        bitmap = img.bitmap,
+                        contentDescription = if (isUser) "已发送图片" else "AI 生成图片",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(7.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0x9A0D1422))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ZoomIn,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text("放大查看", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
             } else if (!isUser && msg.remoteImagePath.isNotBlank()) {
-                Text(
-                    text = "正在加载生成图片…",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = LiquidTokens.SapphireText
-                )
+                var showRetry by remember(msg.remoteImagePath) { mutableStateOf(false) }
+                LaunchedEffect(msg.remoteImagePath) {
+                    showRetry = false
+                    delay(6000)
+                    showRetry = true
+                }
+                val boxShape = RoundedCornerShape(14.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(boxShape)
+                        .background(Color.White.copy(alpha = 0.55f))
+                        .border(0.8.dp, Color(0x3394A9C4), boxShape)
+                        .clickable(enabled = showRetry) {
+                            showRetry = false
+                            onRetryLoadImage(msg.remoteImagePath)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (!showRetry) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = LiquidTokens.SapphireEnd
+                        )
+                        Text(
+                            text = "正在加载生成图片…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = LiquidTokens.SapphireText
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "重新加载图片",
+                            tint = LiquidTokens.SapphireText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "图片加载较慢，点击重新加载",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = LiquidTokens.SapphireText
+                        )
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
             }
             if (msg.mediaSummary.isNotBlank()) {

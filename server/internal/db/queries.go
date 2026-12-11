@@ -1455,11 +1455,15 @@ func (s *Store) DeleteSharedTrip(ctx context.Context, familyID, id string) error
 // --- Usage & Quota ---
 
 func (s *Store) RecordUsage(ctx context.Context, familyID, userID, convID, model string, promptTok, outputTok int, estimatedUSD float64) error {
-	_, err := s.SQL.ExecContext(ctx,
-		`INSERT INTO usage_logs (family_id, user_id, conversation_id, model, prompt_tokens, output_tokens, estimated_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		familyID, userID, convID, model, promptTok, outputTok, estimatedUSD,
-	)
-	return err
+	return s.RecordUsageDetail(ctx, UsageRecord{
+		FamilyID:       familyID,
+		UserID:         userID,
+		ConversationID: convID,
+		Model:          model,
+		PromptTokens:   promptTok,
+		OutputTokens:   outputTok,
+		EstimatedUSD:   estimatedUSD,
+	})
 }
 
 func (s *Store) GetUsageSince(ctx context.Context, familyID string, since time.Time) (UsageSummary, error) {

@@ -24,6 +24,7 @@ import com.familyagent.app.data.SessionStore
 import com.familyagent.app.data.SharedMemoryItem
 import com.familyagent.app.data.SharedTripItem
 import com.familyagent.app.data.StreamEvent
+import com.familyagent.app.data.UsageReportResponse
 import com.familyagent.app.data.UserPreferences
 import com.familyagent.app.tools.ClientToolExecutor
 import kotlinx.coroutines.Dispatchers
@@ -522,7 +523,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun prefetchGeneratedImages(convId: String, msgs: List<ChatMessageItem>) {
-        val pending = msgs.filter { it.remoteImagePath.isNotBlank() && it.localImagePath.isBlank() }
+        val pending = msgs.filter {
+            it.remoteImagePath.isNotBlank() &&
+                (it.localImagePath.isBlank() || !File(it.localImagePath).exists())
+        }
         if (pending.isEmpty()) return
         val cacheDir = getApplication<Application>().cacheDir
         pending.forEach { target ->
@@ -544,6 +548,32 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     snapshot?.let { localCache.saveMessages(convId, it) }
                 }
+            }
+        }
+    }
+
+    fun retryLoadGeneratedImage(msgId: String, remotePath: String) {
+        if (remotePath.isBlank()) return
+        val convId = _state.value.currentConvId
+        val cacheDir = getApplication<Application>().cacheDir
+        viewModelScope.launch {
+            val localPath = runCatching { api.downloadGeneratedImage(remotePath, cacheDir) }.getOrNull()
+            if (!localPath.isNullOrBlank()) {
+                var snapshot: List<ChatMessageItem>? = null
+                _state.update { st ->
+                    val next = st.messages.map { m ->
+                        if (m.id == msgId || m.remoteImagePath == remotePath) {
+                            m.copy(localImagePath = localPath)
+                        } else m
+                    }
+                    snapshot = next
+                    st.copy(messages = next)
+                }
+                if (!convId.isNullOrBlank()) {
+                    snapshot?.let { localCache.saveMessages(convId, it) }
+                }
+            } else {
+                _state.update { it.copy(errorToast = "图片加载失败，请检查网络后重试") }
             }
         }
     }
@@ -1016,6 +1046,36 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { api.deleteTrip(id) }
                 .onSuccess { loadFamilyData() }
                 .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+        }
+    }
+
+    // --- Usage Analytics ---
+
+    suspend fun fetchUsageReport(
+        fromDate: String = "",
+        toDate: String = "",
+        userId: String = "",
+        model: String = "",
+        kind: String = "",
+        tzOffsetMin: Int = 0,
+        limit: Int = 40,
+        offset: Int = 0
+    ): Result<UsageReportResponse> {
+        return runCatching {
+            api.fetchUsageReport(
+                fromDate = fromDate,
+                toDate = toDate,
+                userId = userId,
+                model = model,
+                kind = kind,
+                tzOffsetMin = tzOffsetMin,
+                limit = limit,
+                offset = offset
+            )
+        }.onFailure { e ->
+            if (e is AuthInvalidException) {
+                handleAuthInvalid(e.message ?: "设备已被移除或登录已失效，请重新绑定")
+            }
         }
     }
 

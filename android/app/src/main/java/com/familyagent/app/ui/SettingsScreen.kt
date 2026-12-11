@@ -67,6 +67,7 @@ import java.io.File
 fun SettingsScreen(
     vm: ChatViewModel,
     onOpenMembers: () -> Unit = {},
+    onOpenUsage: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -198,6 +199,20 @@ fun SettingsScreen(
                                 trackColor = LiquidTokens.GlassTrack,
                                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(999.dp))
                             )
+                        } else if (state.monthlyUsedUSD > 0) {
+                            Text(
+                                text = "本月家庭估算消耗：$${"%.4f".format(state.monthlyUsedUSD)}（未设上限）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = LiquidTokens.InkSecondary
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = onOpenUsage,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("查看各模型用量与日期明细", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }

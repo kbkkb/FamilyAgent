@@ -158,7 +158,16 @@ func (o *Orchestrator) SummarizeMemberProfile(ctx context.Context, userID string
 	} else {
 		costUSD = quota.EstimateCostUSD(chosenModel, res.Usage.PromptTokenCount, res.Usage.CandidatesTokenCount)
 	}
-	_ = o.store.RecordUsage(ctx, u.FamilyID, u.ID, "", chosenModel, res.Usage.PromptTokenCount, res.Usage.CandidatesTokenCount, costUSD)
+	_ = o.store.RecordUsageDetail(ctx, db.UsageRecord{
+		FamilyID:     u.FamilyID,
+		UserID:       u.ID,
+		Kind:         "profile",
+		ProviderName: chosenProv.Name,
+		Model:        chosenModel,
+		PromptTokens: res.Usage.PromptTokenCount,
+		OutputTokens: res.Usage.CandidatesTokenCount,
+		EstimatedUSD: costUSD,
+	})
 
 	parsed, err := parseProfileSummaryJSON(res.Text)
 	if err != nil {

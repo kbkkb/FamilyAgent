@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS usage_logs (
 	family_id TEXT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	conversation_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT '',
+	provider_name TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL,
 	prompt_tokens INTEGER NOT NULL DEFAULT 0,
 	output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -137,6 +139,7 @@ CREATE TABLE IF NOT EXISTS usage_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_family_date ON usage_logs(family_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_user_date ON usage_logs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_family_model_date ON usage_logs(family_id, model, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS app_settings (
 	key TEXT PRIMARY KEY,
@@ -215,6 +218,9 @@ var providerMigrations = []string{
 	`ALTER TABLE providers ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'`,
 	`CREATE INDEX IF NOT EXISTS idx_providers_kind_prio ON providers(kind, enabled DESC, priority ASC)`,
 	`ALTER TABLE invite_codes ADD COLUMN target_user_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE usage_logs ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE usage_logs ADD COLUMN provider_name TEXT NOT NULL DEFAULT ''`,
+	`CREATE INDEX IF NOT EXISTS idx_usage_family_model_date ON usage_logs(family_id, model, created_at DESC)`,
 }
 
 func Open(dataDir string) (*Store, error) {
