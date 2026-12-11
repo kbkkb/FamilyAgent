@@ -484,6 +484,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     val merged = mergeLocalMeta(serverMsgs, cachedMsgs)
                     localCache.saveMessages(convId, merged)
                     _state.update { it.copy(messages = merged, statusBanner = null) }
+                    prefetchGeneratedImages(convId, merged)
                 }
                 .onFailure { e ->
                     _state.update {
@@ -493,6 +494,33 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                 }
+        }
+    }
+
+    private fun prefetchGeneratedImages(convId: String, msgs: List<ChatMessageItem>) {
+        val pending = msgs.filter { it.remoteImagePath.isNotBlank() && it.localImagePath.isBlank() }
+        if (pending.isEmpty()) return
+        val cacheDir = getApplication<Application>().cacheDir
+        pending.forEach { target ->
+            viewModelScope.launch {
+                val localPath = runCatching { api.downloadGeneratedImage(target.remoteImagePath, cacheDir) }.getOrNull()
+                if (!localPath.isNullOrBlank()) {
+                    var snapshot: List<ChatMessageItem>? = null
+                    _state.update { st ->
+                        if (st.currentConvId != convId) st
+                        else {
+                            val next = st.messages.map { m ->
+                                if (m.id == target.id || m.remoteImagePath == target.remoteImagePath) {
+                                    m.copy(localImagePath = localPath)
+                                } else m
+                            }
+                            snapshot = next
+                            st.copy(messages = next)
+                        }
+                    }
+                    snapshot?.let { localCache.saveMessages(convId, it) }
+                }
+            }
         }
     }
 
@@ -773,6 +801,40 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                     } else m
                                 }
                             )
+                        }
+                    }
+                    is StreamEvent.ImageGenerated -> {
+                        val url = ev.url
+                        _state.update { st ->
+                            st.copy(
+                                statusBanner = "图片已绘制，正在加载…",
+                                messages = st.messages.map { m ->
+                                    if (m.id == assistantBubbleId) m.copy(remoteImagePath = url) else m
+                                }
+                            )
+                        }
+                        if (url.isNotBlank()) {
+                            viewModelScope.launch {
+                                val localPath = runCatching {
+                                    api.downloadGeneratedImage(url, getApplication<Application>().cacheDir)
+                                }.getOrNull()
+                                if (!localPath.isNullOrBlank()) {
+                                    var activeConvId = ""
+                                    var updatedMsgs: List<ChatMessageItem> = emptyList()
+                                    _state.update { st ->
+                                        activeConvId = st.currentConvId.orEmpty()
+                                        updatedMsgs = st.messages.map { m ->
+                                            if (m.id == assistantBubbleId || m.remoteImagePath == url) {
+                                                m.copy(localImagePath = localPath, remoteImagePath = url)
+                                            } else m
+                                        }
+                                        st.copy(messages = updatedMsgs)
+                                    }
+                                    if (activeConvId.isNotBlank() && updatedMsgs.isNotEmpty()) {
+                                        localCache.saveMessages(activeConvId, updatedMsgs)
+                                    }
+                                }
+                            }
                         }
                     }
                     is StreamEvent.TextDelta -> {

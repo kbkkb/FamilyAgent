@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 CREATE TABLE IF NOT EXISTS providers (
 	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL DEFAULT 'chat',
 	name TEXT NOT NULL,
 	protocol TEXT NOT NULL CHECK(protocol IN ('gemini', 'openai')),
 	base_url TEXT NOT NULL,
@@ -152,6 +153,8 @@ CREATE TABLE IF NOT EXISTS providers (
 	api_keys_json TEXT NOT NULL DEFAULT '[]',
 	default_model TEXT NOT NULL,
 	models_json TEXT NOT NULL DEFAULT '[]',
+	model_prices_json TEXT NOT NULL DEFAULT '{}',
+	extra_json TEXT NOT NULL DEFAULT '{}',
 	priority INTEGER NOT NULL DEFAULT 10,
 	input_price_per_m REAL NOT NULL DEFAULT 0.30,
 	output_price_per_m REAL NOT NULL DEFAULT 2.50,
@@ -206,6 +209,10 @@ var providerMigrations = []string{
 	`ALTER TABLE users ADD COLUMN can_invite INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE users ADD COLUMN can_edit_family INTEGER NOT NULL DEFAULT 1`,
 	`UPDATE users SET can_invite = 1, can_edit_family = 1 WHERE role = 'admin'`,
+	`ALTER TABLE providers ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'`,
+	`ALTER TABLE providers ADD COLUMN model_prices_json TEXT NOT NULL DEFAULT '{}'`,
+	`ALTER TABLE providers ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'`,
+	`CREATE INDEX IF NOT EXISTS idx_providers_kind_prio ON providers(kind, enabled DESC, priority ASC)`,
 }
 
 func Open(dataDir string) (*Store, error) {

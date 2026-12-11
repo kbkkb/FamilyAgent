@@ -153,8 +153,8 @@ func (o *Orchestrator) SummarizeMemberProfile(ctx context.Context, userID string
 	}
 
 	var costUSD float64
-	if chosenProv.InputPricePerM > 0 || chosenProv.OutputPricePerM > 0 {
-		costUSD = (float64(res.Usage.PromptTokenCount)*chosenProv.InputPricePerM + float64(res.Usage.CandidatesTokenCount)*chosenProv.OutputPricePerM) / 1_000_000.0
+	if inPerM, outPerM, explicit := chosenProv.EffectiveChatPrice(chosenModel); explicit {
+		costUSD = (float64(res.Usage.PromptTokenCount)*inPerM + float64(res.Usage.CandidatesTokenCount)*outPerM) / 1_000_000.0
 	} else {
 		costUSD = quota.EstimateCostUSD(chosenModel, res.Usage.PromptTokenCount, res.Usage.CandidatesTokenCount)
 	}

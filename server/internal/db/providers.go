@@ -23,7 +23,41 @@ func dedupStrings(in []string) []string {
 	return out
 }
 
-func hydrateProvider(p *Provider, keysJSON, modelsJSON string) {
+func clampNonNegPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	val := *v
+	if val < 0 {
+		val = 0
+	}
+	return &val
+}
+
+func sanitizeModelPrices(in map[string]ModelPrice) map[string]ModelPrice {
+	out := make(map[string]ModelPrice)
+	for rawKey, mp := range in {
+		k := strings.TrimSpace(rawKey)
+		if k == "" {
+			continue
+		}
+		clean := ModelPrice{
+			InputPerM:  clampNonNegPtr(mp.InputPerM),
+			OutputPerM: clampNonNegPtr(mp.OutputPerM),
+			PerMChars:  clampNonNegPtr(mp.PerMChars),
+			PerImage:   clampNonNegPtr(mp.PerImage),
+		}
+		if clean.InputPerM == nil && clean.OutputPerM == nil && clean.PerMChars == nil && clean.PerImage == nil {
+			continue
+		}
+		out[k] = clean
+	}
+	return out
+}
+
+func hydrateProvider(p *Provider, keysJSON, modelsJSON, pricesJSON, extraJSON string) {
+	p.Kind = NormalizeProviderKind(p.Kind)
+
 	var keys []string
 	_ = json.Unmarshal([]byte(keysJSON), &keys)
 	if strings.TrimSpace(p.APIKey) != "" {
@@ -34,6 +68,10 @@ func hydrateProvider(p *Provider, keysJSON, modelsJSON string) {
 		p.APIKey = p.APIKeys[0]
 		p.HasAPIKey = true
 		p.APIKeyMasked = MaskSecret(p.APIKeys[0])
+	} else {
+		p.APIKey = ""
+		p.HasAPIKey = false
+		p.APIKeyMasked = ""
 	}
 	p.KeyCount = len(p.APIKeys)
 	p.APIKeysMasked = make([]string, 0, len(p.APIKeys))
@@ -50,15 +88,53 @@ func hydrateProvider(p *Provider, keysJSON, modelsJSON string) {
 	if len(p.Models) > 0 {
 		p.DefaultModel = p.Models[0]
 	}
+
+	var prices map[string]ModelPrice
+	if strings.TrimSpace(pricesJSON) != "" {
+		_ = json.Unmarshal([]byte(pricesJSON), &prices)
+	}
+	p.ModelPrices = sanitizeModelPrices(prices)
+
+	var extra map[string]any
+	if strings.TrimSpace(extraJSON) != "" {
+		_ = json.Unmarshal([]byte(extraJSON), &extra)
+	}
+	if extra == nil {
+		extra = make(map[string]any)
+	}
+	p.Extra = extra
+}
+
+const providerSelectCols = `id, kind, name, protocol, base_url, api_key, api_keys_json, default_model, models_json, model_prices_json, extra_json, priority,
+	input_price_per_m, output_price_per_m,
+	supports_audio, supports_video, supports_web_search, is_active, enabled, created_at, updated_at`
+
+func scanProvider(scan func(dest ...any) error) (Provider, error) {
+	var p Provider
+	var keysJSON, modelsJSON, pricesJSON, extraJSON string
+	var sa, sv, sw, act, en int
+	if err := scan(
+		&p.ID, &p.Kind, &p.Name, &p.Protocol, &p.BaseURL, &p.APIKey, &keysJSON,
+		&p.DefaultModel, &modelsJSON, &pricesJSON, &extraJSON, &p.Priority,
+		&p.InputPricePerM, &p.OutputPricePerM, &sa, &sv, &sw, &act, &en,
+		&p.CreatedAt, &p.UpdatedAt,
+	); err != nil {
+		return Provider{}, err
+	}
+	p.SupportsAudio = sa == 1
+	p.SupportsVideo = sv == 1
+	p.SupportsWebSearch = sw == 1
+	p.IsActive = act == 1
+	p.Enabled = en == 1
+	hydrateProvider(&p, keysJSON, modelsJSON, pricesJSON, extraJSON)
+	return p, nil
 }
 
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.SQL.QueryContext(ctx, `
-		SELECT id, name, protocol, base_url, api_key, api_keys_json, default_model, models_json, priority,
-		       input_price_per_m, output_price_per_m,
-		       supports_audio, supports_video, supports_web_search, is_active, enabled, created_at, updated_at
+		SELECT `+providerSelectCols+`
 		FROM providers
-		ORDER BY enabled DESC, priority ASC, is_active DESC, created_at ASC
+		ORDER BY kind ASC, enabled DESC, priority ASC, is_active DESC, created_at ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -66,27 +142,41 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	defer rows.Close()
 	var out []Provider
 	for rows.Next() {
-		var p Provider
-		var keysJSON, modelsJSON string
-		var sa, sv, sw, act, en int
-		if err := rows.Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.APIKey, &keysJSON, &p.DefaultModel, &modelsJSON, &p.Priority,
-			&p.InputPricePerM, &p.OutputPricePerM, &sa, &sv, &sw, &act, &en, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		p, err := scanProvider(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		p.SupportsAudio = sa == 1
-		p.SupportsVideo = sv == 1
-		p.SupportsWebSearch = sw == 1
-		p.IsActive = act == 1
-		p.Enabled = en == 1
-		hydrateProvider(&p, keysJSON, modelsJSON)
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
-// ListEnabledProvidersByPriority returns all enabled providers ordered by priority ascending (1 = highest).
-func (s *Store) ListEnabledProvidersByPriority(ctx context.Context) ([]Provider, error) {
-	all, err := s.ListProviders(ctx)
+func (s *Store) ListProvidersByKind(ctx context.Context, kind string) ([]Provider, error) {
+	k := NormalizeProviderKind(kind)
+	rows, err := s.SQL.QueryContext(ctx, `
+		SELECT `+providerSelectCols+`
+		FROM providers
+		WHERE kind = ?
+		ORDER BY enabled DESC, priority ASC, is_active DESC, created_at ASC
+	`, k)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Provider
+	for rows.Next() {
+		p, err := scanProvider(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListEnabledProvidersByKind returns all enabled providers for the given capability kind ordered by priority ascending (1 = highest).
+func (s *Store) ListEnabledProvidersByKind(ctx context.Context, kind string) ([]Provider, error) {
+	all, err := s.ListProvidersByKind(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -99,35 +189,24 @@ func (s *Store) ListEnabledProvidersByPriority(ctx context.Context) ([]Provider,
 	return out, nil
 }
 
+// ListEnabledProvidersByPriority returns all enabled chat providers ordered by priority ascending (1 = highest).
+func (s *Store) ListEnabledProvidersByPriority(ctx context.Context) ([]Provider, error) {
+	return s.ListEnabledProvidersByKind(ctx, ProviderKindChat)
+}
+
 func (s *Store) GetProviderByID(ctx context.Context, id string) (*Provider, error) {
-	var p Provider
-	var keysJSON, modelsJSON string
-	var sa, sv, sw, act, en int
-	err := s.SQL.QueryRowContext(ctx, `
-		SELECT id, name, protocol, base_url, api_key, api_keys_json, default_model, models_json, priority,
-		       input_price_per_m, output_price_per_m,
-		       supports_audio, supports_video, supports_web_search, is_active, enabled, created_at, updated_at
-		FROM providers WHERE id = ?
-	`, id).Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.APIKey, &keysJSON, &p.DefaultModel, &modelsJSON, &p.Priority,
-		&p.InputPricePerM, &p.OutputPricePerM, &sa, &sv, &sw, &act, &en, &p.CreatedAt, &p.UpdatedAt)
+	p, err := scanProvider(s.SQL.QueryRowContext(ctx, `SELECT `+providerSelectCols+` FROM providers WHERE id = ?`, id).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	p.SupportsAudio = sa == 1
-	p.SupportsVideo = sv == 1
-	p.SupportsWebSearch = sw == 1
-	p.IsActive = act == 1
-	p.Enabled = en == 1
-	hydrateProvider(&p, keysJSON, modelsJSON)
 	return &p, nil
 }
 
-// GetActiveProvider returns the #1 highest-priority enabled provider.
-func (s *Store) GetActiveProvider(ctx context.Context) (*Provider, error) {
-	list, err := s.ListEnabledProvidersByPriority(ctx)
+func (s *Store) GetActiveProviderByKind(ctx context.Context, kind string) (*Provider, error) {
+	list, err := s.ListEnabledProvidersByKind(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +215,11 @@ func (s *Store) GetActiveProvider(ctx context.Context) (*Provider, error) {
 	}
 	p := list[0]
 	return &p, nil
+}
+
+// GetActiveProvider returns the #1 highest-priority enabled chat provider.
+func (s *Store) GetActiveProvider(ctx context.Context) (*Provider, error) {
+	return s.GetActiveProviderByKind(ctx, ProviderKindChat)
 }
 
 func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
@@ -147,8 +231,16 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 	} else {
 		if existing, err := s.GetProviderByID(ctx, p.ID); err == nil {
 			prev = existing
+			p.CreatedAt = existing.CreatedAt
+		} else {
+			p.CreatedAt = now
 		}
 	}
+
+	if strings.TrimSpace(p.Kind) == "" && prev != nil {
+		p.Kind = prev.Kind
+	}
+	p.Kind = NormalizeProviderKind(p.Kind)
 
 	// Merge multi-key pool: if caller left keys empty on edit, preserve previous key pool!
 	keys := dedupStrings(append([]string{p.APIKey}, p.APIKeys...))
@@ -164,7 +256,6 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 
 	// Ordered model list (first model is primary default_model)
 	models := dedupStrings(append(p.Models, p.DefaultModel))
-	// Keep explicit Models ordering if provided, with DefaultModel moved first only when Models was empty
 	if len(p.Models) > 0 {
 		models = dedupStrings(p.Models)
 	}
@@ -173,15 +264,31 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 		p.DefaultModel = models[0]
 	}
 
-	if p.Protocol != "openai" {
-		p.Protocol = "gemini"
+	if p.ModelPrices == nil && prev != nil {
+		p.ModelPrices = prev.ModelPrices
+	}
+	p.ModelPrices = sanitizeModelPrices(p.ModelPrices)
+
+	if p.Extra == nil && prev != nil {
+		p.Extra = prev.Extra
+	}
+	if p.Extra == nil {
+		p.Extra = make(map[string]any)
+	}
+
+	if p.Protocol != "openai" && p.Protocol != "gemini" {
+		if p.Kind == ProviderKindTTS || p.Kind == ProviderKindImage {
+			p.Protocol = "openai"
+		} else {
+			p.Protocol = "gemini"
+		}
 	}
 	if p.Priority <= 0 {
-		if prev != nil && prev.Priority > 0 {
+		if prev != nil && prev.Priority > 0 && prev.Kind == p.Kind {
 			p.Priority = prev.Priority
 		} else {
 			var maxP int
-			_ = s.SQL.QueryRowContext(ctx, `SELECT COALESCE(MAX(priority), 0) FROM providers`).Scan(&maxP)
+			_ = s.SQL.QueryRowContext(ctx, `SELECT COALESCE(MAX(priority), 0) FROM providers WHERE kind = ?`, p.Kind).Scan(&maxP)
 			p.Priority = maxP + 1
 		}
 	}
@@ -191,6 +298,8 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 
 	keysJSON, _ := json.Marshal(p.APIKeys)
 	modelsJSON, _ := json.Marshal(p.Models)
+	pricesJSON, _ := json.Marshal(p.ModelPrices)
+	extraJSON, _ := json.Marshal(p.Extra)
 
 	b2i := func(b bool) int {
 		if b {
@@ -206,24 +315,24 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 	defer func() { _ = tx.Rollback() }()
 
 	if p.IsActive {
-		// Promote to #1 priority if explicitly activated
 		var minP int
-		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(priority), 1) FROM providers WHERE id != ?`, p.ID).Scan(&minP)
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(priority), 1) FROM providers WHERE kind = ? AND id != ?`, p.Kind, p.ID).Scan(&minP)
 		if p.Priority >= minP && minP > 1 {
 			p.Priority = minP - 1
 		} else if minP <= 1 {
-			_, _ = tx.ExecContext(ctx, `UPDATE providers SET priority = priority + 1 WHERE id != ?`, p.ID)
+			_, _ = tx.ExecContext(ctx, `UPDATE providers SET priority = priority + 1 WHERE kind = ? AND id != ?`, p.Kind, p.ID)
 			p.Priority = 1
 		}
-		_, _ = tx.ExecContext(ctx, `UPDATE providers SET is_active = 0`)
+		_, _ = tx.ExecContext(ctx, `UPDATE providers SET is_active = 0 WHERE kind = ?`, p.Kind)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO providers (id, name, protocol, base_url, api_key, api_keys_json, default_model, models_json, priority,
+		INSERT INTO providers (id, kind, name, protocol, base_url, api_key, api_keys_json, default_model, models_json, model_prices_json, extra_json, priority,
 		                       input_price_per_m, output_price_per_m,
 		                       supports_audio, supports_video, supports_web_search, is_active, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			kind = excluded.kind,
 			name = excluded.name,
 			protocol = excluded.protocol,
 			base_url = excluded.base_url,
@@ -231,6 +340,8 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 			api_keys_json = excluded.api_keys_json,
 			default_model = excluded.default_model,
 			models_json = excluded.models_json,
+			model_prices_json = excluded.model_prices_json,
+			extra_json = excluded.extra_json,
 			priority = excluded.priority,
 			input_price_per_m = excluded.input_price_per_m,
 			output_price_per_m = excluded.output_price_per_m,
@@ -240,7 +351,8 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 			is_active = excluded.is_active,
 			enabled = excluded.enabled,
 			updated_at = excluded.updated_at
-	`, p.ID, strings.TrimSpace(p.Name), p.Protocol, p.BaseURL, p.APIKey, string(keysJSON), p.DefaultModel, string(modelsJSON), p.Priority,
+	`, p.ID, p.Kind, strings.TrimSpace(p.Name), p.Protocol, p.BaseURL, p.APIKey, string(keysJSON),
+		p.DefaultModel, string(modelsJSON), string(pricesJSON), string(extraJSON), p.Priority,
 		p.InputPricePerM, p.OutputPricePerM, b2i(p.SupportsAudio), b2i(p.SupportsVideo), b2i(p.SupportsWebSearch),
 		b2i(p.IsActive), b2i(p.Enabled), p.CreatedAt, p.UpdatedAt)
 	if err != nil {
@@ -250,7 +362,7 @@ func (s *Store) UpsertProvider(ctx context.Context, p *Provider) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	hydrateProvider(p, string(keysJSON), string(modelsJSON))
+	hydrateProvider(p, string(keysJSON), string(modelsJSON), string(pricesJSON), string(extraJSON))
 	return nil
 }
 
@@ -283,21 +395,20 @@ func (s *Store) SetProviderEnabled(ctx context.Context, id string, enabled bool)
 }
 
 func (s *Store) SetActiveProvider(ctx context.Context, id string) error {
-	all, err := s.ListProviders(ctx)
+	target, err := s.GetProviderByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	sameKind, err := s.ListProvidersByKind(ctx, target.Kind)
 	if err != nil {
 		return err
 	}
 	ordered := []string{id}
-	found := false
-	for _, p := range all {
+	for _, p := range sameKind {
 		if p.ID == id {
-			found = true
 			continue
 		}
 		ordered = append(ordered, p.ID)
-	}
-	if !found {
-		return ErrNotFound
 	}
 	if err := s.SetProviderEnabled(ctx, id, true); err != nil {
 		return err
@@ -312,7 +423,7 @@ func (s *Store) DeleteProvider(ctx context.Context, id string) error {
 
 func (s *Store) SeedInitialProvider(ctx context.Context, geminiBaseURL, geminiKey, defaultModel string) error {
 	var cnt int
-	if err := s.SQL.QueryRowContext(ctx, `SELECT COUNT(1) FROM providers`).Scan(&cnt); err != nil || cnt > 0 {
+	if err := s.SQL.QueryRowContext(ctx, `SELECT COUNT(1) FROM providers WHERE kind = ?`, ProviderKindChat).Scan(&cnt); err != nil || cnt > 0 {
 		return err
 	}
 	if strings.TrimSpace(geminiKey) == "" {
@@ -325,6 +436,7 @@ func (s *Store) SeedInitialProvider(ctx context.Context, geminiBaseURL, geminiKe
 		geminiBaseURL = "https://generativelanguage.googleapis.com"
 	}
 	return s.UpsertProvider(ctx, &Provider{
+		Kind:              ProviderKindChat,
 		Name:              "Google Gemini",
 		Protocol:          "gemini",
 		BaseURL:           geminiBaseURL,

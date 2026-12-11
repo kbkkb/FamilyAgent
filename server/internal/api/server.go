@@ -92,9 +92,10 @@ func (s *Server) Router() http.Handler {
 			r.Get("/app/update-check", s.handleAppUpdateCheck)
 			r.Get("/app/update-apk", s.handleAppUpdateAPK)
 
-			// Proactive trip + weather reminders & optional Cloud TTS proxy
+			// Proactive trip + weather reminders, Cloud TTS failover proxy & generated image assets
 			r.Get("/reminders/upcoming", s.handleUpcomingReminders)
 			r.Post("/tts", s.handleCloudTTS)
+			r.Get("/generated/{id}", s.handleGetGeneratedImage)
 
 			r.Get("/conversations", s.handleListConversations)
 			r.Post("/conversations", s.handleCreateConversation)
@@ -254,6 +255,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"active_provider":   s.orch.ActiveProviderName(r.Context()),
 		"active_model":      s.orch.ActiveModel(r.Context()),
 		"cloud_tts_enabled": s.isCloudTTSEnabled(r.Context()),
+		"image_gen_enabled": gemini.IsImageGenEnabled(r.Context(), s.store),
 		"enabled_tools":     toolNames,
 		"max_video_seconds": s.store.GetSettingInt(r.Context(), "max_video_seconds", s.cfg.MaxVideoSeconds),
 		"max_image_mb":      s.cfg.MaxImageMB,
@@ -337,8 +339,21 @@ func (s *Server) handleAppUpdateAPK(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) isCloudTTSEnabled(ctx context.Context) bool {
-	return strings.EqualFold(s.store.GetSettingString(ctx, "tts_provider", "system"), "openai_compat") &&
-		strings.TrimSpace(s.store.GetSettingString(ctx, "tts_base_url", "")) != ""
+	return gemini.IsCloudTTSEnabled(ctx, s.store)
+}
+
+func (s *Server) handleGetGeneratedImage(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	full, mimeType, err := gemini.ResolveGeneratedImagePath(s.cfg.DataDir, p.FamilyID, id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeFile(w, r, full)
 }
 
 // handleUpcomingReminders returns family trips occurring today or tomorrow enriched with cached destination weather.
@@ -391,84 +406,67 @@ func (s *Server) handleUpcomingReminders(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-// handleCloudTTS proxies optional OpenAI-compatible /audio/speech endpoints (OpenAI TTS, SiliconFlow CosyVoice,
-// FishAudio, self-hosted Edge-TTS gateway, etc.) so Android voice call gets lifelike speech when configured.
+// handleCloudTTS synthesizes speech using the prioritized TTS provider pool (with automatic model & key failover),
+// seamlessly falling back to legacy app_settings tts_* entries when no dedicated TTS provider is configured.
 func (s *Server) handleCloudTTS(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	p := auth.PrincipalFromContext(ctx)
 	if !s.isCloudTTSEnabled(ctx) {
 		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "cloud tts not configured", "fallback": "system"})
 		return
 	}
 	var req struct {
-		Text  string  `json:"text"`
-		Speed float64 `json:"speed"`
+		Text   string  `json:"text"`
+		Voice  string  `json:"voice"`
+		Format string  `json:"format"`
+		Speed  float64 `json:"speed"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	txt := strings.TrimSpace(req.Text)
-	if txt == "" {
+	if strings.TrimSpace(req.Text) == "" {
 		writeErr(w, http.StatusBadRequest, "text is required")
 		return
 	}
-	if runes := []rune(txt); len(runes) > 1200 {
-		txt = string(runes[:1200])
-	}
-	speed := req.Speed
-	if speed < 0.5 || speed > 2.0 {
-		speed = 1.0
-	}
-
-	baseURL := strings.TrimRight(s.store.GetSettingString(ctx, "tts_base_url", ""), "/")
-	apiKey := s.store.GetSettingString(ctx, "tts_api_key", "")
-	model := s.store.GetSettingString(ctx, "tts_model", "tts-1")
-	voice := s.store.GetSettingString(ctx, "tts_voice", "alloy")
-	proxyURL := s.store.GetSettingString(ctx, "http_proxy_url", "")
-
-	endpoint := baseURL
-	if !strings.HasSuffix(strings.ToLower(endpoint), "/audio/speech") {
-		if !strings.HasSuffix(strings.ToLower(endpoint), "/v1") && !strings.Contains(strings.ToLower(endpoint), "/v1/") {
-			endpoint += "/v1"
+	if s.quota != nil && p != nil {
+		if bst, err := s.quota.CheckBudget(ctx, p.FamilyID); err == nil && !bst.Allowed {
+			writeErr(w, http.StatusPaymentRequired, bst.BlockReason)
+			return
 		}
-		endpoint += "/audio/speech"
 	}
-
-	payload, _ := json.Marshal(map[string]any{
-		"model":           model,
-		"input":           txt,
-		"voice":           voice,
-		"response_format": "mp3",
-		"speed":           speed,
+	var cd *gemini.CooldownTracker
+	if s.orch != nil {
+		cd = s.orch.Cooldown
+	}
+	res, err := gemini.SynthesizeSpeechChain(ctx, s.store, cd, gemini.TTSRequest{
+		Text:   req.Text,
+		Voice:  req.Voice,
+		Format: req.Format,
+		Speed:  req.Speed,
 	})
-	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusBadGateway, "cloud tts failed: "+err.Error())
 		return
 	}
-	upReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+apiKey)
+	if p != nil && res.Model != "" {
+		_ = s.store.RecordUsage(ctx, p.FamilyID, p.UserID, "", "tts:"+res.Model, res.Chars, 0, res.CostUSD)
 	}
-	httpCli := gemini.NewHTTPClient(proxyURL, 30*time.Second)
-	resp, err := httpCli.Do(upReq)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "cloud tts request failed: "+err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("cloud tts HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errRaw))))
-		return
-	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "audio/mpeg"
-	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", res.MIMEType)
+	w.Header().Set("X-TTS-Provider", urlHeaderSafe(res.Provider))
+	w.Header().Set("X-TTS-Model", urlHeaderSafe(res.Model))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = w.Write(res.Audio)
+}
+
+func urlHeaderSafe(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {

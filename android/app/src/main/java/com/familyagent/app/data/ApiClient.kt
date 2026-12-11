@@ -29,6 +29,7 @@ data class ChatMessageItem(
     val content: String,
     val mediaSummary: String = "",
     val localImagePath: String = "",
+    val remoteImagePath: String = "",
     val savedMemoryId: String = "",
     val savedMemoryTitle: String = "",
     val model: String = "",
@@ -250,6 +251,7 @@ sealed class StreamEvent {
     data class Status(val message: String) : StreamEvent()
     data class BudgetWarning(val message: String) : StreamEvent()
     data class MemorySaved(val id: String, val title: String, val content: String) : StreamEvent()
+    data class ImageGenerated(val id: String, val url: String, val model: String = "") : StreamEvent()
     data class ClientToolRequest(
         val turnToken: String,
         val conversationId: String,
@@ -366,11 +368,13 @@ class ApiClient(private val store: SessionStore) {
             val it = arr.getJSONObject(i)
             val mediaRaw = it.optString("media_meta_json", "[]")
             val mediaSummary = parseMediaSummary(mediaRaw)
+            val remoteImg = parseGeneratedImagePath(mediaRaw)
             ChatMessageItem(
                 id = it.getString("id"),
                 role = it.getString("role"),
                 content = it.optString("content", ""),
-                mediaSummary = mediaSummary,
+                mediaSummary = if (remoteImg.isNotBlank()) "" else mediaSummary,
+                remoteImagePath = remoteImg,
                 model = it.optString("model", ""),
                 createdAt = it.optString("created_at", "")
             )
@@ -737,6 +741,13 @@ class ApiClient(private val store: SessionStore) {
                     content = obj.optString("content")
                 )
             )
+            "image_generated" -> onEvent(
+                StreamEvent.ImageGenerated(
+                    id = obj.optString("id"),
+                    url = obj.optString("url"),
+                    model = obj.optString("model")
+                )
+            )
             "client_tool_request" -> {
                 val callsArr = obj.optJSONArray("calls") ?: JSONArray()
                 val calls = List(callsArr.length()) { i ->
@@ -818,6 +829,60 @@ class ApiClient(private val store: SessionStore) {
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    suspend fun downloadGeneratedImage(remotePath: String, cacheDir: File): String? = withContext(Dispatchers.IO) {
+        val clean = remotePath.trim()
+        if (!clean.startsWith("/api/v1/generated/")) return@withContext null
+        val fileName = clean.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "")
+        if (fileName.isBlank()) return@withContext null
+        val dir = File(cacheDir, "gen_images").apply { mkdirs() }
+        val target = File(dir, fileName)
+        if (target.exists() && target.length() > 0L) return@withContext target.absolutePath
+
+        var session = store.load()
+        if (session.serverUrl.isBlank() || session.accessToken.isBlank()) return@withContext null
+        val http = client(streaming = false)
+        fun buildReq(serverUrl: String, accessToken: String) = Request.Builder()
+            .url("$serverUrl$clean")
+            .header("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+        var resp = http.newCall(buildReq(session.serverUrl, session.accessToken)).execute()
+        if (resp.code == 401) {
+            resp.close()
+            if (!tryRefreshTokens()) return@withContext null
+            session = store.load()
+            resp = http.newCall(buildReq(session.serverUrl, session.accessToken)).execute()
+        }
+        resp.use { r ->
+            if (!r.isSuccessful) return@withContext null
+            val bytes = r.body?.bytes() ?: return@withContext null
+            if (bytes.isEmpty()) return@withContext null
+            val tmp = File(dir, "$fileName.tmp")
+            FileOutputStream(tmp).use { it.write(bytes) }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            target.absolutePath
+        }
+    }
+
+    private fun parseGeneratedImagePath(raw: String): String {
+        return try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                if (obj.optString("kind") == "generated_image") {
+                    val u = obj.optString("url", "").trim()
+                    if (u.startsWith("/api/v1/generated/")) return u
+                }
+            }
+            ""
+        } catch (_: Exception) {
+            ""
         }
     }
 

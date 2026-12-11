@@ -139,29 +139,150 @@ type DailyUsage struct {
 	EstimatedUSD float64 `json:"estimated_usd"`
 }
 
+const (
+	ProviderKindChat  = "chat"
+	ProviderKindTTS   = "tts"
+	ProviderKindImage = "image"
+)
+
+func NormalizeProviderKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case ProviderKindTTS:
+		return ProviderKindTTS
+	case ProviderKindImage:
+		return ProviderKindImage
+	default:
+		return ProviderKindChat
+	}
+}
+
+// ModelPrice holds optional per-model pricing overrides inside a provider.
+// Pointer fields distinguish explicit zero pricing (free/local models) from unset (inherit provider default).
+type ModelPrice struct {
+	InputPerM  *float64 `json:"input_per_m,omitempty"`
+	OutputPerM *float64 `json:"output_per_m,omitempty"`
+	PerMChars  *float64 `json:"per_m_chars,omitempty"`
+	PerImage   *float64 `json:"per_image,omitempty"`
+}
+
 type Provider struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name"`
-	Protocol          string    `json:"protocol"` // "gemini" | "openai"
-	BaseURL           string    `json:"base_url"`
-	APIKey            string    `json:"-"`
-	APIKeys           []string  `json:"-"`
-	APIKeyMasked      string    `json:"api_key_masked,omitempty"`
-	APIKeysMasked     []string  `json:"api_keys_masked"`
-	KeyCount          int       `json:"key_count"`
-	HasAPIKey         bool      `json:"has_api_key"`
-	DefaultModel      string    `json:"default_model"`
-	Models            []string  `json:"models"`
-	Priority          int       `json:"priority"`
-	InputPricePerM    float64   `json:"input_price_per_m"`
-	OutputPricePerM   float64   `json:"output_price_per_m"`
-	SupportsAudio     bool      `json:"supports_audio"`
-	SupportsVideo     bool      `json:"supports_video"`
-	SupportsWebSearch bool      `json:"supports_web_search"`
-	IsActive          bool      `json:"is_active"`
-	Enabled           bool      `json:"enabled"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                string                `json:"id"`
+	Kind              string                `json:"kind"` // "chat" | "tts" | "image"
+	Name              string                `json:"name"`
+	Protocol          string                `json:"protocol"` // "gemini" | "openai"
+	BaseURL           string                `json:"base_url"`
+	APIKey            string                `json:"-"`
+	APIKeys           []string              `json:"-"`
+	APIKeyMasked      string                `json:"api_key_masked,omitempty"`
+	APIKeysMasked     []string              `json:"api_keys_masked"`
+	KeyCount          int                   `json:"key_count"`
+	HasAPIKey         bool                  `json:"has_api_key"`
+	DefaultModel      string                `json:"default_model"`
+	Models            []string              `json:"models"`
+	ModelPrices       map[string]ModelPrice `json:"model_prices"`
+	Extra             map[string]any        `json:"extra"`
+	Priority          int                   `json:"priority"`
+	InputPricePerM    float64               `json:"input_price_per_m"`
+	OutputPricePerM   float64               `json:"output_price_per_m"`
+	SupportsAudio     bool                  `json:"supports_audio"`
+	SupportsVideo     bool                  `json:"supports_video"`
+	SupportsWebSearch bool                  `json:"supports_web_search"`
+	IsActive          bool                  `json:"is_active"`
+	Enabled           bool                  `json:"enabled"`
+	CreatedAt         time.Time             `json:"created_at"`
+	UpdatedAt         time.Time             `json:"updated_at"`
+}
+
+func (p Provider) EffectiveChatPrice(model string) (inPerM, outPerM float64, explicit bool) {
+	inPerM = p.InputPricePerM
+	outPerM = p.OutputPricePerM
+	if inPerM < 0 {
+		inPerM = 0
+	}
+	if outPerM < 0 {
+		outPerM = 0
+	}
+	explicit = inPerM > 0 || outPerM > 0
+	if mp, ok := p.ModelPrices[strings.TrimSpace(model)]; ok {
+		if mp.InputPerM != nil {
+			inPerM = *mp.InputPerM
+			if inPerM < 0 {
+				inPerM = 0
+			}
+			explicit = true
+		}
+		if mp.OutputPerM != nil {
+			outPerM = *mp.OutputPerM
+			if outPerM < 0 {
+				outPerM = 0
+			}
+			explicit = true
+		}
+	}
+	return inPerM, outPerM, explicit
+}
+
+func (p Provider) EffectiveTTSPricePerMChars(model string) float64 {
+	if mp, ok := p.ModelPrices[strings.TrimSpace(model)]; ok && mp.PerMChars != nil {
+		if *mp.PerMChars < 0 {
+			return 0
+		}
+		return *mp.PerMChars
+	}
+	if p.InputPricePerM < 0 {
+		return 0
+	}
+	return p.InputPricePerM
+}
+
+func (p Provider) EffectiveImagePrice(model string) float64 {
+	if mp, ok := p.ModelPrices[strings.TrimSpace(model)]; ok && mp.PerImage != nil {
+		if *mp.PerImage < 0 {
+			return 0
+		}
+		return *mp.PerImage
+	}
+	if p.InputPricePerM < 0 {
+		return 0
+	}
+	return p.InputPricePerM
+}
+
+func (p Provider) ExtraString(key, def string) string {
+	if p.Extra == nil {
+		return def
+	}
+	if raw, ok := p.Extra[key]; ok && raw != nil {
+		if s := strings.TrimSpace(fmt.Sprintf("%v", raw)); s != "" && s != "<nil>" {
+			return s
+		}
+	}
+	return def
+}
+
+func (p Provider) ExtraFloat(key string, def float64) float64 {
+	if p.Extra == nil {
+		return def
+	}
+	raw, ok := p.Extra[key]
+	if !ok || raw == nil {
+		return def
+	}
+	switch v := raw.(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f
+		}
+	}
+	return def
 }
 
 func MaskSecret(s string) string {

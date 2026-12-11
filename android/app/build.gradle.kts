@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val propVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
         val propVersionName = (project.findProperty("appVersionName") as String?)?.trim()?.removePrefix("v")
-        versionCode = propVersionCode ?: 300
-        versionName = if (!propVersionName.isNullOrBlank()) propVersionName else "0.3.0"
+        versionCode = propVersionCode ?: 301
+        versionName = if (!propVersionName.isNullOrBlank()) propVersionName else "0.3.1"
 
         vectorDrawables {
             useSupportLibrary = true

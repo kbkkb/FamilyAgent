@@ -2,6 +2,7 @@ package admin
 
 import (
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ import (
 	"github.com/kbkkb/FamilyAgent/server/internal/version"
 )
 
-//go:embed web/index.html
+//go:embed web/index.html web/styles.css web/app.js
 var webFS embed.FS
 
 type Server struct {
@@ -67,6 +68,7 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 
 	r.Get("/", s.handleIndex)
+	r.Get("/assets/{file}", s.handleAsset)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "familyagent-admin", "version": version.Version})
 	})
@@ -86,17 +88,23 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/dashboard", s.handleDashboard)
 
-			// Multi-provider & multi-key priority failover management
+			// Multi-provider & multi-key priority failover management (chat / tts / image)
 			r.Get("/providers", s.handleListProviders)
 			r.Post("/providers", s.handleUpsertProvider)
 			r.Post("/providers/reorder", s.handleReorderProviders)
 			r.Post("/providers/fetch-models", s.handleFetchProviderModels)
 			r.Post("/providers/test-draft", s.handleTestDraftProvider)
+			r.Post("/providers/migrate-legacy-tts", s.handleMigrateLegacyTTS)
 			r.Post("/providers/{id}/activate", s.handleActivateProvider)
 			r.Post("/providers/{id}/toggle", s.handleToggleProvider)
 			r.Post("/providers/{id}/clear-cooldown", s.handleClearProviderCooldown)
 			r.Post("/providers/{id}/test", s.handleTestProvider)
 			r.Delete("/providers/{id}", s.handleDeleteProvider)
+
+			// Interactive TTS & image generation chain previews + generated archive viewing
+			r.Post("/tts/preview", s.handleTTSPreview)
+			r.Post("/image/preview", s.handleImagePreview)
+			r.Get("/generated/{id}", s.handleGetGeneratedImage)
 
 			// Global runtime settings, search keys, tool toggles & guardrails
 			r.Get("/settings", s.handleGetSettings)
@@ -152,10 +160,49 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
+	file := chi.URLParam(r, "file")
+	var contentType string
+	switch file {
+	case "styles.css":
+		contentType = "text/css; charset=utf-8"
+	case "app.js":
+		contentType = "application/javascript; charset=utf-8"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	raw, err := webFS.ReadFile("web/" + file)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleGetGeneratedImage(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	full, mimeType, err := gemini.ResolveGeneratedImagePath(s.cfg.DataDir, p.FamilyID, id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeFile(w, r, full)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -324,7 +371,16 @@ type providerView struct {
 }
 
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.ListProviders(r.Context())
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	var (
+		items []db.Provider
+		err   error
+	)
+	if kind != "" {
+		items, err = s.store.ListProvidersByKind(r.Context(), kind)
+	} else {
+		items, err = s.store.ListProviders(r.Context())
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -347,23 +403,26 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpsertProvider(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID                string   `json:"id"`
-		Name              string   `json:"name"`
-		Protocol          string   `json:"protocol"`
-		BaseURL           string   `json:"base_url"`
-		APIKey            string   `json:"api_key"`
-		APIKeys           []string `json:"api_keys"`
-		KeyMode           string   `json:"key_mode"` // "preserve" (default if empty) | "append" | "replace"
-		DefaultModel      string   `json:"default_model"`
-		Models            []string `json:"models"`
-		Priority          int      `json:"priority"`
-		InputPricePerM    float64  `json:"input_price_per_m"`
-		OutputPricePerM   float64  `json:"output_price_per_m"`
-		SupportsAudio     bool     `json:"supports_audio"`
-		SupportsVideo     bool     `json:"supports_video"`
-		SupportsWebSearch bool     `json:"supports_web_search"`
-		IsActive          bool     `json:"is_active"`
-		Enabled           *bool    `json:"enabled"`
+		ID                string                   `json:"id"`
+		Kind              string                   `json:"kind"` // "chat" | "tts" | "image"
+		Name              string                   `json:"name"`
+		Protocol          string                   `json:"protocol"`
+		BaseURL           string                   `json:"base_url"`
+		APIKey            string                   `json:"api_key"`
+		APIKeys           []string                 `json:"api_keys"`
+		KeyMode           string                   `json:"key_mode"` // "preserve" (default if empty) | "append" | "replace"
+		DefaultModel      string                   `json:"default_model"`
+		Models            []string                 `json:"models"`
+		ModelPrices       map[string]db.ModelPrice `json:"model_prices"`
+		Extra             map[string]any           `json:"extra"`
+		Priority          int                      `json:"priority"`
+		InputPricePerM    float64                  `json:"input_price_per_m"`
+		OutputPricePerM   float64                  `json:"output_price_per_m"`
+		SupportsAudio     bool                     `json:"supports_audio"`
+		SupportsVideo     bool                     `json:"supports_video"`
+		SupportsWebSearch bool                     `json:"supports_web_search"`
+		IsActive          bool                     `json:"is_active"`
+		Enabled           *bool                    `json:"enabled"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -426,12 +485,15 @@ func (s *Server) handleUpsertProvider(w http.ResponseWriter, r *http.Request) {
 
 	p := &db.Provider{
 		ID:                strings.TrimSpace(req.ID),
+		Kind:              strings.TrimSpace(req.Kind),
 		Name:              req.Name,
 		Protocol:          req.Protocol,
 		BaseURL:           req.BaseURL,
 		APIKeys:           finalKeys,
 		DefaultModel:      models[0],
 		Models:            models,
+		ModelPrices:       req.ModelPrices,
+		Extra:             req.Extra,
 		Priority:          req.Priority,
 		InputPricePerM:    req.InputPricePerM,
 		OutputPricePerM:   req.OutputPricePerM,
@@ -515,47 +577,147 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "provider not found")
 		return
 	}
+	var req struct {
+		Model       string  `json:"model"`
+		Text        string  `json:"text"`
+		Voice       string  `json:"voice"`
+		Speed       float64 `json:"speed"`
+		Prompt      string  `json:"prompt"`
+		Size        string  `json:"size"`
+		AspectRatio string  `json:"aspect_ratio"`
+	}
+	_ = decodeJSON(r, &req)
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = p.DefaultModel
+	}
 	proxyURL := s.store.GetSettingString(r.Context(), "http_proxy_url", "")
 	keys := s.cooldown.OrderedKeys(p.ID, p.APIKeys)
 	var lastErr error
 	var lastMs int64
 	for idx, k := range keys {
-		reply, ms, err := gemini.TestProviderConnection(r.Context(), p.Protocol, p.BaseURL, k, p.DefaultModel, proxyURL)
-		lastMs = ms
-		if err == nil {
-			s.cooldown.MarkHealthy(p.ID, k)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":         true,
-				"latency_ms": ms,
-				"reply":      reply,
-				"key_index":  idx + 1,
-				"model":      p.DefaultModel,
-			})
-			return
+		switch p.Kind {
+		case db.ProviderKindTTS:
+			txt := strings.TrimSpace(req.Text)
+			if txt == "" {
+				txt = "你好，这里是 FamilyAgent 语音合成通道测试。"
+			}
+			voice := strings.TrimSpace(req.Voice)
+			if voice == "" {
+				defV := "alloy"
+				if p.Protocol == "gemini" {
+					defV = "Kore"
+				}
+				voice = p.ExtraString("voice", defV)
+			}
+			format := p.ExtraString("response_format", "mp3")
+			speed := req.Speed
+			if speed < 0.25 || speed > 4.0 {
+				speed = p.ExtraFloat("speed", 1.0)
+			}
+			res, callErr := gemini.SynthesizeSpeechSingle(r.Context(), p.Protocol, p.BaseURL, k, model, voice, format, speed, txt, proxyURL)
+			if callErr == nil {
+				s.cooldown.MarkHealthy(p.ID, k)
+				chars := len([]rune(txt))
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":           true,
+					"kind":         p.Kind,
+					"latency_ms":   res.LatencyMS,
+					"mime_type":    res.MIMEType,
+					"audio_base64": base64.StdEncoding.EncodeToString(res.Audio),
+					"key_index":    idx + 1,
+					"model":        model,
+					"voice":        voice,
+					"cost_usd":     float64(chars) * p.EffectiveTTSPricePerMChars(model) / 1_000_000.0,
+				})
+				return
+			}
+			s.cooldown.MarkFailed(p.ID, k, callErr)
+			lastErr = callErr
+		case db.ProviderKindImage:
+			prompt := strings.TrimSpace(req.Prompt)
+			if prompt == "" {
+				prompt = "A serene sunlit glass teacup on a wooden table, soft watercolor morning light, minimalist"
+			}
+			size := strings.TrimSpace(req.Size)
+			if size == "" {
+				size = p.ExtraString("default_size", "1024x1024")
+			}
+			ratio := strings.TrimSpace(req.AspectRatio)
+			if ratio == "" {
+				ratio = p.ExtraString("default_aspect_ratio", "")
+			}
+			res, callErr := gemini.GenerateImageSingle(r.Context(), p.Protocol, p.BaseURL, k, model, gemini.ImageGenRequest{
+				Prompt:      prompt,
+				Size:        size,
+				Quality:     p.ExtraString("default_quality", ""),
+				AspectRatio: ratio,
+				APIMode:     p.ExtraString("api_mode", "auto"),
+			}, proxyURL)
+			if callErr == nil {
+				s.cooldown.MarkHealthy(p.ID, k)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":             true,
+					"kind":           p.Kind,
+					"latency_ms":     res.LatencyMS,
+					"mime_type":      res.MIMEType,
+					"image_base64":   base64.StdEncoding.EncodeToString(res.Bytes),
+					"key_index":      idx + 1,
+					"model":          model,
+					"api_mode":       res.APIMode,
+					"revised_prompt": res.RevisedPrompt,
+					"cost_usd":       p.EffectiveImagePrice(model),
+				})
+				return
+			}
+			s.cooldown.MarkFailed(p.ID, k, callErr)
+			lastErr = callErr
+		default:
+			reply, ms, callErr := gemini.TestProviderConnection(r.Context(), p.Protocol, p.BaseURL, k, model, proxyURL)
+			lastMs = ms
+			if callErr == nil {
+				s.cooldown.MarkHealthy(p.ID, k)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":         true,
+					"kind":       p.Kind,
+					"latency_ms": ms,
+					"reply":      reply,
+					"key_index":  idx + 1,
+					"model":      model,
+				})
+				return
+			}
+			s.cooldown.MarkFailed(p.ID, k, callErr)
+			lastErr = callErr
 		}
-		s.cooldown.MarkFailed(p.ID, k, err)
-		lastErr = err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "latency_ms": lastMs, "error": lastErr.Error()})
+	errMsg := "no api key available"
+	if lastErr != nil {
+		errMsg = lastErr.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "latency_ms": lastMs, "error": errMsg})
 }
 
 func (s *Server) handleTestDraftProvider(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID           string `json:"id"`
-		Protocol     string `json:"protocol"`
-		BaseURL      string `json:"base_url"`
-		APIKey       string `json:"api_key"`
-		DefaultModel string `json:"default_model"`
+		ID           string         `json:"id"`
+		Kind         string         `json:"kind"`
+		Protocol     string         `json:"protocol"`
+		BaseURL      string         `json:"base_url"`
+		APIKey       string         `json:"api_key"`
+		DefaultModel string         `json:"default_model"`
+		Extra        map[string]any `json:"extra"`
+		Text         string         `json:"text"`
+		Prompt       string         `json:"prompt"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	// Accept first non-empty line when user pasted multiple keys
 	apiKey := ""
 	for _, line := range strings.Split(req.APIKey, "\n") {
-		if s := strings.TrimSpace(line); s != "" {
-			apiKey = s
+		if sv := strings.TrimSpace(line); sv != "" {
+			apiKey = sv
 			break
 		}
 	}
@@ -568,13 +730,165 @@ func (s *Server) handleTestDraftProvider(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "请先填写 Base URL 和至少一个模型 ID")
 		return
 	}
+	tmpProv := db.Provider{Protocol: req.Protocol, Extra: req.Extra}
+	kind := db.NormalizeProviderKind(req.Kind)
 	proxyURL := s.store.GetSettingString(r.Context(), "http_proxy_url", "")
-	reply, ms, err := gemini.TestProviderConnection(r.Context(), req.Protocol, req.BaseURL, apiKey, req.DefaultModel, proxyURL)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "latency_ms": ms, "error": err.Error()})
+
+	switch kind {
+	case db.ProviderKindTTS:
+		txt := strings.TrimSpace(req.Text)
+		if txt == "" {
+			txt = "你好，这是 FamilyAgent 语音试听测试。"
+		}
+		defV := "alloy"
+		if req.Protocol == "gemini" {
+			defV = "Kore"
+		}
+		voice := tmpProv.ExtraString("voice", defV)
+		res, err := gemini.SynthesizeSpeechSingle(r.Context(), req.Protocol, req.BaseURL, apiKey, req.DefaultModel, voice, tmpProv.ExtraString("response_format", "mp3"), tmpProv.ExtraFloat("speed", 1.0), txt, proxyURL)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"kind":         kind,
+			"latency_ms":   res.LatencyMS,
+			"mime_type":    res.MIMEType,
+			"audio_base64": base64.StdEncoding.EncodeToString(res.Audio),
+			"voice":        voice,
+			"model":        req.DefaultModel,
+		})
+	case db.ProviderKindImage:
+		prompt := strings.TrimSpace(req.Prompt)
+		if prompt == "" {
+			prompt = "A cozy sunlit glass cup of jasmine tea on pale oak wood, soft pastel daylight, minimalist photography"
+		}
+		res, err := gemini.GenerateImageSingle(r.Context(), req.Protocol, req.BaseURL, apiKey, req.DefaultModel, gemini.ImageGenRequest{
+			Prompt:      prompt,
+			Size:        tmpProv.ExtraString("default_size", "1024x1024"),
+			Quality:     tmpProv.ExtraString("default_quality", ""),
+			AspectRatio: tmpProv.ExtraString("default_aspect_ratio", ""),
+			APIMode:     tmpProv.ExtraString("api_mode", "auto"),
+		}, proxyURL)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"kind":         kind,
+			"latency_ms":   res.LatencyMS,
+			"mime_type":    res.MIMEType,
+			"image_base64": base64.StdEncoding.EncodeToString(res.Bytes),
+			"api_mode":     res.APIMode,
+			"model":        req.DefaultModel,
+		})
+	default:
+		reply, ms, err := gemini.TestProviderConnection(r.Context(), req.Protocol, req.BaseURL, apiKey, req.DefaultModel, proxyURL)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "latency_ms": ms, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": kind, "latency_ms": ms, "reply": reply})
+	}
+}
+
+func (s *Server) handleTTSPreview(w http.ResponseWriter, r *http.Request) {
+	var req gemini.TTSRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "latency_ms": ms, "reply": reply})
+	if strings.TrimSpace(req.Text) == "" {
+		req.Text = "你好，欢迎使用 FamilyAgent，今天天气温和舒适。"
+	}
+	res, err := gemini.SynthesizeSpeechChain(r.Context(), s.store, s.cooldown, req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"mime_type":    res.MIMEType,
+		"audio_base64": base64.StdEncoding.EncodeToString(res.Audio),
+		"provider":     res.Provider,
+		"model":        res.Model,
+		"voice":        res.Voice,
+		"latency_ms":   res.LatencyMS,
+		"cost_usd":     res.CostUSD,
+		"chars":        res.Chars,
+	})
+}
+
+func (s *Server) handleImagePreview(w http.ResponseWriter, r *http.Request) {
+	var req gemini.ImageGenRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		writeErr(w, http.StatusBadRequest, "请输入画面描述提示词")
+		return
+	}
+	res, err := gemini.GenerateImageChain(r.Context(), s.store, s.cooldown, req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if p := auth.PrincipalFromContext(r.Context()); p != nil && res.Model != "" {
+		_ = s.store.RecordUsage(r.Context(), p.FamilyID, p.UserID, "", res.Model, 0, 0, res.CostUSD)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"mime_type":      res.MIMEType,
+		"image_base64":   base64.StdEncoding.EncodeToString(res.Bytes),
+		"provider":       res.Provider,
+		"model":          res.Model,
+		"api_mode":       res.APIMode,
+		"size":           res.Size,
+		"latency_ms":     res.LatencyMS,
+		"cost_usd":       res.CostUSD,
+		"revised_prompt": res.RevisedPrompt,
+	})
+}
+
+func (s *Server) handleMigrateLegacyTTS(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	baseURL := strings.TrimSpace(s.store.GetSettingString(ctx, "tts_base_url", ""))
+	if baseURL == "" {
+		writeErr(w, http.StatusBadRequest, "没有可迁移的旧版 TTS 配置")
+		return
+	}
+	apiKey := strings.TrimSpace(s.store.GetSettingString(ctx, "tts_api_key", ""))
+	model := strings.TrimSpace(s.store.GetSettingString(ctx, "tts_model", "tts-1"))
+	voice := strings.TrimSpace(s.store.GetSettingString(ctx, "tts_voice", "alloy"))
+	var keys []string
+	if apiKey != "" {
+		keys = []string{apiKey}
+	}
+	prov := &db.Provider{
+		Kind:         db.ProviderKindTTS,
+		Name:         "已迁移云端 TTS",
+		Protocol:     "openai",
+		BaseURL:      baseURL,
+		APIKeys:      keys,
+		DefaultModel: model,
+		Models:       []string{model},
+		Extra: map[string]any{
+			"voice":           voice,
+			"response_format": "mp3",
+			"speed":           1.0,
+		},
+		IsActive: true,
+		Enabled:  true,
+	}
+	if err := s.store.UpsertProvider(ctx, prov); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.SetSetting(ctx, "tts_provider", "system")
+	writeJSON(w, http.StatusOK, map[string]any{"migrated": true, "provider": prov})
 }
 
 func (s *Server) handleFetchProviderModels(w http.ResponseWriter, r *http.Request) {
@@ -655,11 +969,41 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		hasProvider = true
 	}
 
+	channelInfo := func(kind string) map[string]any {
+		list, _ := s.store.ListEnabledProvidersByKind(ctx, kind)
+		if len(list) > 0 {
+			return map[string]any{
+				"enabled":         true,
+				"count":           len(list),
+				"active_provider": list[0].Name,
+				"active_model":    list[0].DefaultModel,
+			}
+		}
+		return map[string]any{
+			"enabled":         false,
+			"count":           0,
+			"active_provider": "",
+			"active_model":    "",
+		}
+	}
+	ttsInfo := channelInfo(db.ProviderKindTTS)
+	if en, _ := ttsInfo["enabled"].(bool); !en && gemini.IsCloudTTSEnabled(ctx, s.store) {
+		ttsInfo["enabled"] = true
+		ttsInfo["legacy"] = true
+		ttsInfo["active_provider"] = "旧版单点配置"
+		ttsInfo["active_model"] = s.store.GetSettingString(ctx, "tts_model", "tts-1")
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"budget":          bst,
 		"has_provider":    hasProvider,
 		"active_provider": activeProvName,
 		"active_model":    activeModel,
+		"channels": map[string]any{
+			"chat":  channelInfo(db.ProviderKindChat),
+			"tts":   ttsInfo,
+			"image": channelInfo(db.ProviderKindImage),
+		},
 		"member_count":    len(users),
 		"active_devices":  activeDevices,
 		"usage_by_member": byMember,
@@ -670,22 +1014,26 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"system_prompt":                s.store.GetSettingString(ctx, "system_prompt", gemini.DefaultSystemPrompt),
-		"voice_call_prompt":            s.store.GetSettingString(ctx, "voice_call_prompt", gemini.DefaultVoiceCallPrompt),
-		"history_window":               s.store.GetSettingInt(ctx, "history_window", 12),
-		"max_video_seconds":            s.store.GetSettingInt(ctx, "max_video_seconds", s.cfg.MaxVideoSeconds),
-		"daily_budget_soft_usd":        s.store.GetSettingFloat(ctx, "daily_budget_soft_usd", s.cfg.DailyBudgetSoftUSD),
-		"daily_budget_hard_usd":        s.store.GetSettingFloat(ctx, "daily_budget_hard_usd", s.cfg.DailyBudgetHardUSD),
-		"monthly_budget_soft_usd":      s.store.GetSettingFloat(ctx, "monthly_budget_soft_usd", s.cfg.MonthlyBudgetSoftUSD),
-		"monthly_budget_hard_usd":      s.store.GetSettingFloat(ctx, "monthly_budget_hard_usd", s.cfg.MonthlyBudgetHardUSD),
+		"system_prompt":                 s.store.GetSettingString(ctx, "system_prompt", gemini.DefaultSystemPrompt),
+		"voice_call_prompt":             s.store.GetSettingString(ctx, "voice_call_prompt", gemini.DefaultVoiceCallPrompt),
+		"default_system_prompt":         gemini.DefaultSystemPrompt,
+		"default_voice_call_prompt":     gemini.DefaultVoiceCallPrompt,
+		"history_window":                s.store.GetSettingInt(ctx, "history_window", 12),
+		"max_video_seconds":             s.store.GetSettingInt(ctx, "max_video_seconds", s.cfg.MaxVideoSeconds),
+		"daily_budget_soft_usd":         s.store.GetSettingFloat(ctx, "daily_budget_soft_usd", s.cfg.DailyBudgetSoftUSD),
+		"daily_budget_hard_usd":         s.store.GetSettingFloat(ctx, "daily_budget_hard_usd", s.cfg.DailyBudgetHardUSD),
+		"monthly_budget_soft_usd":       s.store.GetSettingFloat(ctx, "monthly_budget_soft_usd", s.cfg.MonthlyBudgetSoftUSD),
+		"monthly_budget_hard_usd":       s.store.GetSettingFloat(ctx, "monthly_budget_hard_usd", s.cfg.MonthlyBudgetHardUSD),
 		"tool_weather_enabled":          s.store.GetSettingBool(ctx, "tool_weather_enabled", true),
 		"tool_fx_rate_enabled":          s.store.GetSettingBool(ctx, "tool_fx_rate_enabled", true),
 		"tool_web_search_enabled":       s.store.GetSettingBool(ctx, "tool_web_search_enabled", true),
 		"tool_webpage_reader_enabled":   s.store.GetSettingBool(ctx, "tool_webpage_reader_enabled", true),
 		"tool_memory_auto_save_enabled": s.store.GetSettingBool(ctx, "tool_memory_auto_save_enabled", true),
+		"tool_image_gen_enabled":        s.store.GetSettingBool(ctx, "tool_image_gen_enabled", true),
 		"tool_cn_12306_client_enabled":  s.store.GetSettingBool(ctx, "tool_cn_12306_client_enabled", true),
 		"tool_cn_transit_enabled":       s.store.GetSettingBool(ctx, "tool_cn_transit_enabled", false),
 		"tool_bus_dashboard_enabled":    s.store.GetSettingBool(ctx, "tool_bus_dashboard_enabled", true),
+		"has_legacy_tts":                strings.EqualFold(s.store.GetSettingString(ctx, "tts_provider", "system"), "openai_compat") && strings.TrimSpace(s.store.GetSettingString(ctx, "tts_base_url", "")) != "",
 		"has_tavily_key":                s.store.GetSettingString(ctx, "search_tavily_api_key", "") != "",
 		"has_brave_key":                 s.store.GetSettingString(ctx, "search_brave_api_key", "") != "",
 		"search_searxng_url":            s.store.GetSettingString(ctx, "search_searxng_url", ""),
@@ -726,6 +1074,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"tool_web_search_enabled":       true,
 		"tool_webpage_reader_enabled":   true,
 		"tool_memory_auto_save_enabled": true,
+		"tool_image_gen_enabled":        true,
 		"tool_cn_12306_client_enabled":  true,
 		"tool_cn_transit_enabled":       true,
 		"tool_bus_dashboard_enabled":    true,

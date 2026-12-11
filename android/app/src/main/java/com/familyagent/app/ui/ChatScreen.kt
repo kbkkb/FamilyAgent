@@ -1303,13 +1303,20 @@ private fun MessageBubble(
             if (thumbBitmap != null) {
                 Image(
                     bitmap = thumbBitmap,
-                    contentDescription = "已发送图片",
+                    contentDescription = if (isUser) "已发送图片" else "AI 生成图片",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 200.dp)
+                        .heightIn(max = if (isUser) 200.dp else 280.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .clickable { onPreviewImage(msg.localImagePath) }
+                )
+                Spacer(Modifier.height(6.dp))
+            } else if (!isUser && msg.remoteImagePath.isNotBlank()) {
+                Text(
+                    text = "正在加载生成图片…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = LiquidTokens.SapphireText
                 )
                 Spacer(Modifier.height(6.dp))
             }

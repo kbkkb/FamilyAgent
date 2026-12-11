@@ -86,10 +86,12 @@ type pendingTurn struct {
 	WebSearchOnly  bool
 	Contents       []Content
 	ExpectedCalls  []FunctionCall
-	ToolLogs       []ToolLogEntry
-	PromptTokens   int
-	OutputTokens   int
-	ExpiresAt      time.Time
+	ToolLogs        []ToolLogEntry
+	mediaMu         sync.Mutex
+	GeneratedImages []GeneratedImageMeta
+	PromptTokens    int
+	OutputTokens    int
+	ExpiresAt       time.Time
 }
 
 type Orchestrator struct {
@@ -391,6 +393,30 @@ func (o *Orchestrator) ResumeClientTool(ctx context.Context, userID, turnToken s
 func (o *Orchestrator) runToolLoop(ctx context.Context, pt *pendingTurn, sink EventSink) error {
 	webSearchOn := o.store.GetSettingBool(ctx, "tool_web_search_enabled", o.cfg.ToolWebSearchEnabled)
 	decls := o.registry.ActiveDeclarations(ctx)
+	if IsImageGenEnabled(ctx, o.store) {
+		decls = append(decls, tools.Declaration{
+			Name:        "generate_image",
+			Description: "根据用户描述生成一张原创图片或插画（仅当用户明确要求画图、生成图片、做海报/头像/示意图时调用）。建议将 prompt 润色为清晰具体的画面描述。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"prompt": map[string]any{
+						"type":        "string",
+						"description": "详细的画面描述提示词，包含主体、风格、光线、构图等细节。",
+					},
+					"aspect_ratio": map[string]any{
+						"type":        "string",
+						"description": "可选画幅比例，例如 1:1、16:9、9:16、4:3、3:4。",
+					},
+					"size": map[string]any{
+						"type":        "string",
+						"description": "可选像素尺寸，例如 1024x1024、1536x1024、1024x1536。",
+					},
+				},
+				"required": []string{"prompt"},
+			},
+		})
+	}
 	proxyURL := o.store.GetSettingString(ctx, "http_proxy_url", "")
 
 	const maxRounds = 4
@@ -626,6 +652,8 @@ func formatToolStatus(toolName, fallback string, args map[string]any) string {
 		if title, ok := args["title"].(string); ok && strings.TrimSpace(title) != "" {
 			return fmt.Sprintf("正在记住「%s」…", strings.TrimSpace(title))
 		}
+	case "generate_image":
+		return "正在绘制图片，请稍候…"
 	}
 	return fallback
 }
@@ -639,6 +667,65 @@ func (o *Orchestrator) execCloudTools(ctx context.Context, pt *pendingTurn, call
 		wg.Add(1)
 		go func(idx int, call FunctionCall) {
 			defer wg.Done()
+			if call.Name == "generate_image" {
+				_ = sink.SendEvent("tool_status", map[string]any{"tool": "generate_image", "message": "正在绘制图片，请稍候…"})
+				if o.quota != nil {
+					if bst, berr := o.quota.CheckBudget(ctx, pt.FamilyID); berr == nil && !bst.Allowed {
+						logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Error: bst.BlockReason}
+						parts[idx] = Part{FunctionResponse: &FunctionResponse{ID: call.ID, Name: call.Name, Response: map[string]any{"error": bst.BlockReason}}}
+						return
+					}
+				}
+				prompt, _ := call.Args["prompt"].(string)
+				size, _ := call.Args["size"].(string)
+				ratio, _ := call.Args["aspect_ratio"].(string)
+				imgRes, err := GenerateImageChain(ctx, o.store, o.Cooldown, ImageGenRequest{
+					Prompt:      prompt,
+					Size:        size,
+					AspectRatio: ratio,
+				})
+				if err != nil {
+					logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Error: err.Error()}
+					parts[idx] = Part{FunctionResponse: &FunctionResponse{ID: call.ID, Name: call.Name, Response: map[string]any{"error": err.Error()}}}
+					return
+				}
+				imgID, normMIME, err := SaveGeneratedImage(o.cfg.DataDir, pt.FamilyID, imgRes.MIMEType, imgRes.Bytes)
+				if err != nil {
+					logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Error: err.Error()}
+					parts[idx] = Part{FunctionResponse: &FunctionResponse{ID: call.ID, Name: call.Name, Response: map[string]any{"error": err.Error()}}}
+					return
+				}
+				_ = o.store.RecordUsage(ctx, pt.FamilyID, pt.UserID, pt.ConversationID, imgRes.Model, 0, 0, imgRes.CostUSD)
+				meta := GeneratedImageMeta{
+					Kind:     "generated_image",
+					ID:       imgID,
+					URL:      "/api/v1/generated/" + imgID,
+					MIMEType: normMIME,
+					Prompt:   strings.TrimSpace(prompt),
+					Model:    imgRes.Model,
+					Provider: imgRes.Provider,
+					Size:     imgRes.Size,
+					CostUSD:  imgRes.CostUSD,
+				}
+				pt.mediaMu.Lock()
+				pt.GeneratedImages = append(pt.GeneratedImages, meta)
+				pt.mediaMu.Unlock()
+				_ = sink.SendEvent("image_generated", meta)
+				respMap := map[string]any{
+					"generated": true,
+					"id":        imgID,
+					"model":     imgRes.Model,
+					"provider":  imgRes.Provider,
+					"cost_usd":  imgRes.CostUSD,
+					"note":      "图片已直接展示在用户的聊天气泡中，请用 1~2 句亲切简短的话介绍画面即可，不要输出图片 URL、Markdown 图片链接或 base64。",
+				}
+				if imgRes.RevisedPrompt != "" {
+					respMap["revised_prompt"] = imgRes.RevisedPrompt
+				}
+				logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Result: respMap}
+				parts[idx] = Part{FunctionResponse: &FunctionResponse{ID: call.ID, Name: call.Name, Response: respMap}}
+				return
+			}
 			t, ok := o.registry.Get(call.Name)
 			if !ok || t.Run == nil {
 				errMsg := "unknown tool: " + call.Name
@@ -689,12 +776,18 @@ func (o *Orchestrator) finishTurn(ctx context.Context, pt *pendingTurn, reply st
 	}
 
 	var costUSD float64
-	if prov.InputPricePerM > 0 || prov.OutputPricePerM > 0 {
-		costUSD = (float64(pt.PromptTokens)*prov.InputPricePerM + float64(pt.OutputTokens)*prov.OutputPricePerM) / 1_000_000.0
+	if inPerM, outPerM, explicit := prov.EffectiveChatPrice(modelLabel); explicit {
+		costUSD = (float64(pt.PromptTokens)*inPerM + float64(pt.OutputTokens)*outPerM) / 1_000_000.0
 	} else {
 		costUSD = quota.EstimateCostUSD(modelLabel, pt.PromptTokens, pt.OutputTokens)
 	}
 	toolJSON, _ := json.Marshal(pt.ToolLogs)
+	mediaJSON := "[]"
+	if len(pt.GeneratedImages) > 0 {
+		if raw, err := json.Marshal(pt.GeneratedImages); err == nil {
+			mediaJSON = string(raw)
+		}
+	}
 
 	msg := &db.Message{
 		ConversationID: pt.ConversationID,
@@ -702,6 +795,7 @@ func (o *Orchestrator) finishTurn(ctx context.Context, pt *pendingTurn, reply st
 		FamilyID:       pt.FamilyID,
 		Role:           "assistant",
 		Content:        reply,
+		MediaMetaJSON:  mediaJSON,
 		ToolCallsJSON:  string(toolJSON),
 		Model:          modelLabel,
 		PromptTokens:   pt.PromptTokens,
@@ -713,7 +807,7 @@ func (o *Orchestrator) finishTurn(ctx context.Context, pt *pendingTurn, reply st
 	}
 	_ = o.store.RecordUsage(ctx, pt.FamilyID, pt.UserID, pt.ConversationID, modelLabel, pt.PromptTokens, pt.OutputTokens, costUSD)
 
-	if err := sink.SendEvent("done", map[string]any{
+	donePayload := map[string]any{
 		"conversation_id": pt.ConversationID,
 		"message_id":      msg.ID,
 		"provider":        prov.Name,
@@ -721,7 +815,11 @@ func (o *Orchestrator) finishTurn(ctx context.Context, pt *pendingTurn, reply st
 		"prompt_tokens":   pt.PromptTokens,
 		"output_tokens":   pt.OutputTokens,
 		"estimated_usd":   costUSD,
-	}); err != nil {
+	}
+	if len(pt.GeneratedImages) > 0 {
+		donePayload["media"] = pt.GeneratedImages
+	}
+	if err := sink.SendEvent("done", donePayload); err != nil {
 		return err
 	}
 	o.MaybeRefreshMemberProfileAsync(pt.UserID, pt.FamilyID)

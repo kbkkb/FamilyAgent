@@ -75,7 +75,7 @@ func (s *Store) ListFamilyMemberProfiles(ctx context.Context, familyID string) (
 		       COALESCE(mp.summary, ''), COALESCE(mp.habits_json, '[]'), COALESCE(mp.preferences_json, '[]'),
 		       COALESCE(mp.recent_topics_json, '[]'), COALESCE(mp.manual_notes, ''),
 		       COALESCE(mp.auto_inject, 1), COALESCE(mp.message_count_at_summary, 0),
-		       mp.last_summarized_at, COALESCE(mp.updated_at, u.created_at),
+		       mp.last_summarized_at, mp.updated_at, u.created_at,
 		       (SELECT COUNT(1) FROM messages m WHERE m.user_id = u.id AND m.role = 'user') AS total_user_msgs,
 		       (SELECT COUNT(1) FROM conversations c WHERE c.user_id = u.id) AS total_convs
 		FROM users u
@@ -93,16 +93,21 @@ func (s *Store) ListFamilyMemberProfiles(ctx context.Context, familyID string) (
 		var p MemberProfile
 		var habitsJSON, prefsJSON, topicsJSON string
 		var autoInj int
-		var lastSum sql.NullTime
+		var lastSum, profUpdated, userCreated sql.NullTime
 		if err := rows.Scan(
 			&p.UserID, &p.FamilyID, &p.UserDisplayName, &p.UserRole,
 			&p.Summary, &habitsJSON, &prefsJSON,
 			&topicsJSON, &p.ManualNotes,
 			&autoInj, &p.MessageCountAtSummary,
-			&lastSum, &p.UpdatedAt,
+			&lastSum, &profUpdated, &userCreated,
 			&p.TotalUserMessages, &p.TotalConversations,
 		); err != nil {
 			return nil, err
+		}
+		if profUpdated.Valid {
+			p.UpdatedAt = profUpdated.Time
+		} else if userCreated.Valid {
+			p.UpdatedAt = userCreated.Time
 		}
 		p.Habits = decodeStringSlice(habitsJSON)
 		p.Preferences = decodeStringSlice(prefsJSON)
