@@ -899,7 +899,7 @@ function moveDrawerModel(idx, delta) {
 function removeDrawerModel(idx) {
   state.drawerModels.splice(idx, 1);
   renderDrawerModels();
-  renderFetchedChips();
+  renderFetchedSelect();
 }
 
 function addModelFromInput() {
@@ -913,7 +913,7 @@ function addModelFromInput() {
   }
   $('addModelInput').value = '';
   renderDrawerModels();
-  renderFetchedChips();
+  renderFetchedSelect();
 }
 
 async function fetchModelsInDrawer() {
@@ -933,9 +933,10 @@ async function fetchModelsInDrawer() {
       })
     });
     state.fetchedModels = d.models || [];
+    $('fetchedDatalist').innerHTML = state.fetchedModels.map(m => `<option value="${esc(m)}"></option>`).join('');
     $('fetchedFilter').value = '';
     $('fetchedBox').classList.remove('hidden');
-    renderFetchedChips();
+    renderFetchedSelect();
     toast(`已拉取 ${state.fetchedModels.length} 个模型`);
   } catch (e) {
     toast(e.message);
@@ -945,23 +946,34 @@ async function fetchModelsInDrawer() {
   }
 }
 
-function renderFetchedChips() {
+function renderFetchedSelect() {
   if ($('fetchedBox').classList.contains('hidden')) return;
+  const sel = $('fetchedSelect');
+  const prev = sel.value;
   const kw = $('fetchedFilter').value.trim().toLowerCase();
   const filtered = state.fetchedModels.filter(m => !kw || m.toLowerCase().includes(kw));
-  $('fetchedCount').textContent = `${filtered.length} / ${state.fetchedModels.length}`;
   const pickedSet = new Set(state.drawerModels.map(x => x.id));
-  $('fetchedList').innerHTML = filtered.slice(0, 120).map(m =>
-    `<button type="button" class="fetched-chip ${pickedSet.has(m) ? 'picked' : ''}" onclick="toggleFetchedModel(${jsStr(m)})">${esc(m)}</button>`
-  ).join('') || '<span class="muted-sm">无匹配模型</span>';
+  const headText = filtered.length
+    ? `请选择模型（${filtered.length}${kw ? ' / ' + state.fetchedModels.length : ''} 个）…`
+    : '无匹配模型';
+  sel.innerHTML = `<option value="">${esc(headText)}</option>` + filtered.map(m =>
+    `<option value="${esc(m)}">${pickedSet.has(m) ? '✓ ' : ''}${esc(m)}</option>`
+  ).join('');
+  if (prev && filtered.includes(prev)) sel.value = prev;
 }
 
-function toggleFetchedModel(id) {
-  const idx = state.drawerModels.findIndex(x => x.id === id);
-  if (idx >= 0) state.drawerModels.splice(idx, 1);
-  else state.drawerModels.push({ id, input_per_m: '', output_per_m: '', per_m_chars: '', per_image: '' });
+function addSelectedFetchedModel() {
+  const sel = $('fetchedSelect');
+  const id = (sel.value || '').trim();
+  if (!id) { toast('请先从下拉框选择一个模型'); return; }
+  if (state.drawerModels.some(x => x.id === id)) {
+    toast('该模型已在队列中');
+    return;
+  }
+  state.drawerModels.push({ id, input_per_m: '', output_per_m: '', per_m_chars: '', per_image: '' });
+  sel.value = '';
   renderDrawerModels();
-  renderFetchedChips();
+  renderFetchedSelect();
 }
 
 function collectDrawerExtra(kind) {

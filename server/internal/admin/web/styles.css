@@ -581,16 +581,11 @@ table.data .col-r{text-align:right}
 .edit-model-table .price-col{width:118px}
 .edit-model-table .act-col{width:112px;text-align:right;white-space:nowrap}
 
-.fetched-box{
-  border:1px solid var(--line);border-radius:10px;padding:10px;
-  background:rgba(248,250,252,.9);display:flex;flex-direction:column;gap:8px;
+.fetched-bar{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:8px 10px;border-radius:10px;
+  border:1px solid var(--line);background:rgba(248,250,252,.9);
 }
-.fetched-list{display:flex;flex-wrap:wrap;gap:5px;max-height:150px;overflow-y:auto}
-.fetched-chip{
-  height:25px;padding:0 9px;border-radius:7px;font:500 11.5px/1 var(--mono);
-  background:#fff;border:1px solid var(--line-strong);color:var(--ink-2);box-shadow:none;
-}
-.fetched-chip.picked{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}
 
 /* Compact Dialog (Proxy & Image Lightbox) */
 .dialog-mask{

@@ -777,16 +777,15 @@
           <button type="button" class="sm" id="fetchModelsBtn" onclick="fetchModelsInDrawer()">拉取远端模型</button>
         </div>
 
-        <div id="fetchedBox" class="fetched-box hidden">
-          <div class="between">
-            <input id="fetchedFilter" class="sm" placeholder="筛选模型 ID…" oninput="renderFetchedChips()" style="max-width:260px" />
-            <div class="row">
-              <span id="fetchedCount" class="muted-sm num"></span>
-              <button type="button" class="ghost sm" onclick="$('fetchedBox').classList.add('hidden')">收起</button>
-            </div>
-          </div>
-          <div id="fetchedList" class="fetched-list"></div>
+        <div id="fetchedBox" class="fetched-bar hidden">
+          <input id="fetchedFilter" class="sm" placeholder="筛选…" oninput="renderFetchedSelect()" style="width:128px;flex-shrink:0" />
+          <select id="fetchedSelect" class="sm mono" style="flex:1;min-width:0"></select>
+          <button type="button" class="sm pri" onclick="addSelectedFetchedModel()">加入队列</button>
+          <button type="button" class="icon-btn" onclick="$('fetchedBox').classList.add('hidden')" title="收起" aria-label="收起">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
         </div>
+        <datalist id="fetchedDatalist"></datalist>
 
         <div class="table-wrap">
           <table class="edit-model-table">
@@ -796,7 +795,7 @@
         </div>
 
         <div class="row-nowrap">
-          <input id="addModelInput" class="sm mono" placeholder="手动输入模型 ID 后回车添加" style="flex:1" />
+          <input id="addModelInput" class="sm mono" list="fetchedDatalist" placeholder="手动输入模型 ID 后回车添加" style="flex:1" />
           <button type="button" class="sm" onclick="addModelFromInput()">添加模型</button>
         </div>
 
