@@ -1394,7 +1394,7 @@ private fun MessageBubble(
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-            } else if (!isUser && msg.remoteImagePath.isNotBlank()) {
+            } else if (msg.remoteImagePath.isNotBlank()) {
                 var showRetry by remember(msg.remoteImagePath) { mutableStateOf(false) }
                 LaunchedEffect(msg.remoteImagePath) {
                     showRetry = false

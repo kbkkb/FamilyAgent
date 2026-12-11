@@ -984,7 +984,8 @@ class ApiClient(private val store: SessionStore) {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
-                if (obj.optString("kind") == "generated_image") {
+                val kind = obj.optString("kind")
+                if (kind == "generated_image" || kind == "user_image") {
                     val u = obj.optString("url", "").trim()
                     if (u.startsWith("/api/v1/generated/")) return u
                 }

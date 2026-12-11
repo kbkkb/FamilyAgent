@@ -399,8 +399,8 @@
       <div id="imagePlayground" class="playground hidden">
         <div class="between" style="margin-bottom:10px">
           <div>
-            <strong style="font-size:14px">图像生成联调</strong>
-            <span class="muted-sm" style="margin-left:8px">按当前优先级链路实际绘图并统计费用</span>
+            <strong style="font-size:14px">图像生成 / 原图改图联调</strong>
+            <span class="muted-sm" style="margin-left:8px">不传参考图测纯文生图；上传参考图可实测保留原图改图（AI P图）</span>
           </div>
           <button class="icon-btn" onclick="togglePlayground(false)" aria-label="收起">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -408,19 +408,31 @@
         </div>
         <div class="form-grid cols-3" style="align-items:end">
           <div class="field" style="grid-column:span 2">
-            <label for="pgImgPrompt">画面描述</label>
-            <input id="pgImgPrompt" placeholder="例如：清晨阳光洒在浅色橡木桌上的透明玻璃茶杯，柔和插画风格" />
+            <label for="pgImgPrompt">画面描述 / 改图指令</label>
+            <input id="pgImgPrompt" placeholder="文生图如：清晨阳光下的玻璃茶杯；改图如：在原图汽车引擎盖上加一只睡觉的橘猫，保留原车与背景" />
           </div>
           <div class="row-nowrap">
-            <div class="field" style="width:128px">
+            <div class="field" style="width:142px">
               <label for="pgImgSize">尺寸</label>
               <select id="pgImgSize">
+                <option value="">自动（改图保原比例）</option>
                 <option value="1024x1024">1:1 (1024)</option>
                 <option value="1536x1024">16:9 横图</option>
                 <option value="1024x1536">9:16 竖图</option>
               </select>
             </div>
-            <button id="pgImgBtn" class="pri" onclick="runImagePlayground()">立即生图</button>
+            <button id="pgImgBtn" class="pri" onclick="runImagePlayground()">立即出图</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;gap:10px">
+          <label class="btn-file sm">
+            <input id="pgImgRefFile" type="file" accept="image/png,image/jpeg,image/webp" onchange="onPgRefFileChanged(this)" class="hidden" />
+            上传参考原图（可选 · 测改图）
+          </label>
+          <div id="pgRefPreview" class="pg-ref-preview hidden">
+            <img id="pgRefThumb" alt="参考原图" />
+            <span id="pgRefName" class="muted-sm truncate" style="max-width:180px"></span>
+            <button type="button" class="ghost sm" onclick="clearPgRefImage()">移除</button>
           </div>
         </div>
         <div id="pgImgOut" class="playground-output hidden"></div>
@@ -496,7 +508,7 @@
             </div>
           </div>
           <div class="setting-row">
-            <div><div class="setting-title">对话图像生成</div><div class="setting-desc">开启且已配置生图通道时，成员可在对话中直接让助手画图</div></div>
+            <div><div class="setting-title">对话生图与原图改图</div><div class="setting-desc">开启且已配置生图通道时，支持文生图、发照片保留原图改图（AI P图）及多轮追问续改</div></div>
             <label class="switch"><input type="checkbox" id="flagImageGen" /><span class="switch-track"></span></label>
           </div>
           <div class="setting-row">
@@ -508,7 +520,7 @@
             <label class="switch"><input type="checkbox" id="flagFX" /><span class="switch-track"></span></label>
           </div>
           <div class="setting-row">
-            <div><div class="setting-title">联网搜索</div><div class="setting-desc">未填写专用 Key 时默认使用免费 DuckDuckGo 或 Gemini 原生搜索</div></div>
+            <div><div class="setting-title">联网搜索（Gemini 免专用 Key）</div><div class="setting-desc">已配置 Gemini 通道时自动走 Gemini 原生 Google Search，无需额外搜索 Key；非 Gemini 模型可配 Tavily/Brave 或自动回退 DuckDuckGo</div></div>
             <label class="switch"><input type="checkbox" id="flagSearch" /><span class="switch-track"></span></label>
           </div>
           <div class="setting-row">
@@ -537,51 +549,75 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h3 class="card-title">联网搜索源</h3>
-                <div class="card-sub">留空不覆盖已保存密钥</div>
+                <h3 class="card-title">联网搜索源（可选）</h3>
+                <div class="card-sub">留空不覆盖已保存密钥；按 Tavily → Brave → SearXNG → Gemini 原生搜索 → DuckDuckGo 优先级调用</div>
               </div>
             </div>
-            <div class="stack">
+            <div class="api-callout ok">
+              <strong>使用 Gemini 时无需填任何搜索 API Key：</strong>只要「模型与路由」中已启用 Gemini 对话通道并开启「Gemini 原生联网搜索」，普通对话调用搜索和「全网搜索」模式都会自动调用 Google Search Grounding。下方密钥仅当你主用 DeepSeek / OpenAI / 本地 Ollama 等非 Gemini 模型、或希望指定第三方搜索引擎时才需要填写。
+            </div>
+            <div class="stack" style="margin-top:12px">
               <div class="field">
-                <label for="setTavily">Tavily API Key <span id="stTavily" class="muted-sm"></span></label>
-                <input id="setTavily" type="password" placeholder="留空保持不变" />
+                <label for="setTavily">Tavily API Key（非 Gemini 推荐）<span id="stTavily" class="muted-sm"></span></label>
+                <input id="setTavily" type="password" placeholder="tvly-...（留空保持不变）" />
               </div>
               <div class="field">
                 <label for="setBrave">Brave Search API Key <span id="stBrave" class="muted-sm"></span></label>
-                <input id="setBrave" type="password" placeholder="留空保持不变" />
+                <input id="setBrave" type="password" placeholder="BSA...（留空保持不变）" />
               </div>
               <div class="field">
                 <label for="setSearxng">自建 SearXNG 地址</label>
                 <input id="setSearxng" placeholder="如 https://search.example.com" />
               </div>
             </div>
+            <details class="api-guide">
+              <summary>查看搜索 API 免费申请教程（非 Gemini 模型可选）</summary>
+              <ol>
+                <li><strong>Tavily（推荐，每月 1,000 次免费）</strong>：访问 <a href="https://app.tavily.com" target="_blank" rel="noopener noreferrer">app.tavily.com</a> 用 Google/GitHub 注册登录 → 首页 <code>API Keys</code> 直接复制 <code>tvly-</code> 开头的密钥。</li>
+                <li><strong>Brave Search（每月 2,000 次免费）</strong>：访问 <a href="https://api.search.brave.com/app/keys" target="_blank" rel="noopener noreferrer">api.search.brave.com/app/keys</a> → 选择 <code>Free</code> 套餐 → 生成并复制 Key。</li>
+                <li><strong>自建 SearXNG（完全免费无限次）</strong>：Docker 启动 SearXNG 后，在 <code>settings.yml</code> 的 <code>search.formats</code> 中启用 <code>json</code>，把访问地址填入上方即可。</li>
+              </ol>
+            </details>
           </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <h3 class="card-title">实时公交数据源</h3>
-                <div class="card-sub">用于大陆城市站点、线路及实时叠加</div>
+                <h3 class="card-title">实时公交数据源（高德）</h3>
+                <div class="card-sub">香港九巴/城巴免 Key 开箱即用；中国大陆公交站、线路与换乘需填高德 Web 服务 Key</div>
               </div>
             </div>
-            <div class="stack">
+            <div class="api-callout warn">
+              <strong>大陆公交查不到站点？</strong>中国大陆的附近公交站、经过班次、线路站点与公交换乘依赖高德地图接口，填写下方<strong>高德 Web 服务 Key</strong>并点右上角「保存更改」后即刻生效（个人免费额度每日数千次，全家日常完全够用）。
+            </div>
+            <div class="stack" style="margin-top:12px">
               <div class="field">
                 <label for="setAmap">高德 Web 服务 Key <span id="stAmap" class="muted-sm"></span></label>
-                <input id="setAmap" type="password" placeholder="留空保持不变" />
+                <input id="setAmap" type="password" placeholder="32 位高德 Web 服务 Key（留空保持不变）" />
               </div>
               <div class="field">
                 <label for="setTransitCity">默认城市</label>
-                <input id="setTransitCity" placeholder="如 深圳 / 上海（留空按定位自动识别）" />
+                <input id="setTransitCity" placeholder="如 深圳 / 上海 / 广州（留空按手机定位自动识别）" />
               </div>
               <div class="field">
                 <label for="setTransitRtUrl">自定义实时公交 API（可选）</label>
                 <input id="setTransitRtUrl" placeholder="https://bus-rt.example.com/eta" />
+                <span class="field-hint">高德公开接口提供站点/线路/首末班，不含实时到站分钟数；如有自建或第三方车距接口可填此项叠加实时 ETA</span>
               </div>
               <div class="field">
                 <label for="setTransitRtKey">自定义实时源 Key <span id="stTransitRtKey" class="muted-sm"></span></label>
                 <input id="setTransitRtKey" type="password" placeholder="留空保持不变" />
               </div>
             </div>
+            <details class="api-guide" open>
+              <summary>如何免费申请高德 Web 服务 Key（2 分钟搞定）</summary>
+              <ol>
+                <li>打开高德开放平台控制台：<a href="https://console.amap.com/dev/key/app" target="_blank" rel="noopener noreferrer">console.amap.com/dev/key/app</a>，使用支付宝/高德账号登录并完成个人实名认证。</li>
+                <li>点击右上角「<strong>创建新应用</strong>」（名称如 <code>FamilyAgent</code>，类型选「出行/工具」均可）。</li>
+                <li>在新应用右侧点击「<strong>添加 Key</strong>」→ <strong>服务平台务必选择「Web 服务」</strong>（⚠️ 切勿选「Web端(JS API)」或「Android 平台」，否则接口会报错无法查询！）。</li>
+                <li>IP 白名单保持留空，提交后复制生成的 32 位 Key，粘贴到上方「高德 Web 服务 Key」并点本页右上角「保存更改」即可。</li>
+              </ol>
+            </details>
           </div>
         </div>
       </div>
@@ -932,6 +968,15 @@
             <option value="replace">完全替换现有 Key 池</option>
           </select>
         </div>
+        <details class="api-guide" style="margin-top:4px">
+          <summary>常见模型平台 API Key 获取入口与选型提示</summary>
+          <ul>
+            <li><strong>Google Gemini（对话 + 原生搜索 + 改图推荐）</strong>：<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>，支持免额外交费 Google 搜索与原图编辑（生图请选 <code>gemini-2.5-flash-image</code> / <code>nano-banana</code> 系列，<code>imagen</code> 仅支持纯文生图）。</li>
+            <li><strong>DeepSeek</strong>：<a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer">platform.deepseek.com/api_keys</a>（性价比对话模型）。</li>
+            <li><strong>硅基流动（国内直连）</strong>：<a href="https://cloud.siliconflow.cn/account/ak" target="_blank" rel="noopener noreferrer">cloud.siliconflow.cn/account/ak</a>（支持对话、CosyVoice 语音与 FLUX 生图）。</li>
+            <li><strong>OpenRouter（多模型聚合）</strong>：<a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">openrouter.ai/keys</a>（一套 Key 调用 Gemini / OpenAI / Claude 等）。</li>
+          </ul>
+        </details>
       </div>
 
       <div class="drawer-section">

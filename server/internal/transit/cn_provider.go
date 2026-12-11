@@ -38,7 +38,7 @@ type amapCachedLine struct {
 func (s *Service) amapNearbyStops(ctx context.Context, lat, lng float64, city string) (*NearbyResponse, error) {
 	key := s.amapKey(ctx)
 	if key == "" {
-		return nil, fmt.Errorf("未配置高德 Web API Key")
+		return nil, fmt.Errorf("未配置高德 Web 服务 Key，请前往 Web 管理后台 → 工具与数据源（内附免费申请教程）配置")
 	}
 
 	gLat, gLng := WGS84ToGCJ02(lat, lng)
@@ -180,7 +180,7 @@ func (s *Service) amapStopArrivals(ctx context.Context, stopID, stopName, city s
 func (s *Service) amapSearch(ctx context.Context, query, city string) (*SearchResponse, error) {
 	key := s.amapKey(ctx)
 	if key == "" {
-		return nil, fmt.Errorf("未配置高德 Web API Key")
+		return nil, fmt.Errorf("未配置高德 Web 服务 Key，请前往 Web 管理后台 → 工具与数据源（内附免费申请教程）配置")
 	}
 
 	var stops []Stop

@@ -12,6 +12,7 @@ const state = {
   drawerModels: [], // [{ id, input_per_m, output_per_m, per_m_chars, per_image }]
   fetchedModels: [],
   playgroundOpen: { tts: false, image: false },
+  pgRefImageDataUrl: '',
   usageRange: 'month',
   usageOffset: 0,
   usageLimit: 50,
@@ -934,27 +935,55 @@ async function runTTSPlayground() {
   }
 }
 
+function onPgRefFileChanged(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) { clearPgRefImage(); return; }
+  if (file.size > 12 * 1024 * 1024) {
+    toast('参考图片不能超过 12MB');
+    clearPgRefImage();
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    state.pgRefImageDataUrl = String(reader.result || '');
+    $('pgRefThumb').src = state.pgRefImageDataUrl;
+    $('pgRefName').textContent = file.name;
+    $('pgRefPreview').classList.remove('hidden');
+  };
+  reader.readAsDataURL(file);
+}
+
+function clearPgRefImage() {
+  state.pgRefImageDataUrl = '';
+  if ($('pgImgRefFile')) $('pgImgRefFile').value = '';
+  if ($('pgRefPreview')) $('pgRefPreview').classList.add('hidden');
+}
+
 async function runImagePlayground() {
   const prompt = $('pgImgPrompt').value.trim();
-  if (!prompt) { toast('请先输入画面描述'); return; }
+  if (!prompt) { toast('请先输入画面描述或改图指令'); return; }
   const btn = $('pgImgBtn'), out = $('pgImgOut');
+  const hasRef = !!state.pgRefImageDataUrl;
   btn.disabled = true;
   out.className = 'playground-output inline-result';
-  out.textContent = '正在绘制图片，通常需要 5–25 秒…';
+  out.textContent = hasRef ? '正在基于参考原图编辑，通常需要 8–30 秒…' : '正在绘制图片，通常需要 5–25 秒…';
   try {
+    const body = { prompt, size: $('pgImgSize').value };
+    if (hasRef) body.reference_images = [state.pgRefImageDataUrl];
     const r = await api('/admin/api/image/preview', {
       method: 'POST',
-      body: JSON.stringify({ prompt, size: $('pgImgSize').value })
+      body: JSON.stringify(body)
     });
     if (!r.ok) {
       out.className = 'playground-output inline-result err';
       out.textContent = '出图失败：' + (r.error || '未知错误');
     } else {
       const src = `data:${esc(r.mime_type || 'image/png')};base64,${r.image_base64}`;
+      const modeTag = r.edit_mode ? '<span class="badge ok">原图改图</span>' : '<span class="badge accent">纯文生图</span>';
       out.className = 'playground-output inline-result ok';
       out.innerHTML = `
         <div class="between">
-          <span><strong>${esc(r.provider)}</strong> · <span class="mono">${esc(r.model)}</span>（${esc(r.api_mode)}）</span>
+          <span class="row">${modeTag}<strong>${esc(r.provider)}</strong> · <span class="mono">${esc(r.model)}</span>（${esc(r.api_mode)}）</span>
           <span class="muted-sm num">${r.latency_ms} ms · ${fmtUSD(r.cost_usd, 4)}</span>
         </div>
         <img class="playground-img" style="margin-top:10px" src="${src}" alt="预览图" onclick="openLightbox(this.src)" />`;
@@ -1852,13 +1881,14 @@ function renderMessageMedia(raw) {
   try {
     const arr = JSON.parse(raw);
     if (!Array.isArray(arr) || !arr.length) return '';
-    const imgs = arr.filter(x => x && x.kind === 'generated_image' && x.id);
-    const others = arr.filter(x => !x || x.kind !== 'generated_image');
+    const imgs = arr.filter(x => x && (x.kind === 'generated_image' || x.kind === 'user_image') && x.id);
+    const others = arr.filter(x => !x || (x.kind !== 'generated_image' && x.kind !== 'user_image'));
     let html = '';
     if (imgs.length) {
       html += '<div class="msg-gen-grid">' + imgs.map(im => {
         const src = '/admin/api/generated/' + encodeURIComponent(im.id);
-        return `<img class="msg-gen-img" src="${src}" alt="${esc(im.prompt || 'AI 生成图片')}" title="${esc(im.model || '')}" onclick="openLightbox(this.src)" />`;
+        const alt = im.kind === 'user_image' ? (im.filename || '用户原图') : (im.prompt || 'AI 生成图片');
+        return `<img class="msg-gen-img" src="${src}" alt="${esc(alt)}" title="${esc(im.model || alt)}" onclick="openLightbox(this.src)" />`;
       }).join('') + '</div>';
     }
     if (others.length) {

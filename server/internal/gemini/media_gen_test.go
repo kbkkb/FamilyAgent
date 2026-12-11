@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/kbkkb/FamilyAgent/server/internal/config"
 	"github.com/kbkkb/FamilyAgent/server/internal/db"
+	"github.com/kbkkb/FamilyAgent/server/internal/tools"
 )
 
 // Minimal valid 1x1 PNG bytes.
@@ -232,5 +235,204 @@ func TestGenerateImageProtocolsAndStorageSafety(t *testing.T) {
 	}
 	if got := ResolveImageAPIMode("openai", "https://api.openai.com/v1", "gpt-image-1", "auto"); got != "openai_images" {
 		t.Fatalf("got %s", got)
+	}
+}
+
+func TestImageEditingAllProtocols(t *testing.T) {
+	b64 := base64.StdEncoding.EncodeToString(tinyPNG)
+	ref := ReferenceImage{Data: tinyPNG, MIMEType: "image/png", Filename: "car.png"}
+
+	// 1. gemini_generate_content carries inlineData + prompt and does NOT force aspectRatio
+	t.Run("gemini_generate_content_edit", func(t *testing.T) {
+		var sawInlineData, sawAspectRatio bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			s := string(raw)
+			if strings.Contains(s, `"inlineData"`) && strings.Contains(s, b64) {
+				sawInlineData = true
+			}
+			if strings.Contains(s, `"aspectRatio"`) {
+				sawAspectRatio = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": b64}}}}}},
+			})
+		}))
+		defer srv.Close()
+
+		res, err := GenerateImageSingle(context.Background(), "gemini", srv.URL, "k", "gemini-2.5-flash-image", ImageGenRequest{
+			Prompt:          "在原车引擎盖上加一只睡觉的猫，保持原车与背景不变",
+			ReferenceImages: []ReferenceImage{ref},
+		}, "")
+		if err != nil || !res.EditMode || !sawInlineData || sawAspectRatio {
+			t.Fatalf("gemini edit check failed: err=%v edit=%v inline=%v aspect=%v", err, res != nil && res.EditMode, sawInlineData, sawAspectRatio)
+		}
+	})
+
+	// 2. openai_chat sends multimodal content array with data URI image_url
+	t.Run("openai_chat_edit", func(t *testing.T) {
+		var sawImageURL bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), `"image_url"`) && strings.Contains(string(raw), "data:image/png;base64,"+b64) {
+				sawImageURL = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{"images": []any{map[string]any{"image_url": map[string]any{"url": "data:image/png;base64," + b64}}}}}},
+			})
+		}))
+		defer srv.Close()
+
+		res, err := GenerateImageSingle(context.Background(), "openai", srv.URL, "k", "google/gemini-2.5-flash-image", ImageGenRequest{
+			Prompt:          "add a sleeping cat on the hood",
+			APIMode:         "openai_chat",
+			ReferenceImages: []ReferenceImage{ref},
+		}, "")
+		if err != nil || !res.EditMode || !sawImageURL {
+			t.Fatalf("openai_chat edit failed: err=%v edit=%v sawImg=%v", err, res != nil && res.EditMode, sawImageURL)
+		}
+	})
+
+	// 3. openai_images hits /images/edits with multipart/form-data and image/png part
+	t.Run("openai_images_edit_multipart", func(t *testing.T) {
+		var sawPath, sawMultipart, sawImagePart bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/images/edits") {
+				sawPath = true
+			}
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+				sawMultipart = true
+			}
+			mr, err := r.MultipartReader()
+			if err == nil {
+				for {
+					part, perr := mr.NextPart()
+					if perr != nil {
+						break
+					}
+					if part.FormName() == "image" && part.Header.Get("Content-Type") == "image/png" {
+						data, _ := io.ReadAll(part)
+						if bytes.Equal(data, tinyPNG) {
+							sawImagePart = true
+						}
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []any{map[string]any{"b64_json": b64}},
+			})
+		}))
+		defer srv.Close()
+
+		res, err := GenerateImageSingle(context.Background(), "openai", srv.URL, "k", "gpt-image-1", ImageGenRequest{
+			Prompt:                 "add a sleeping cat on the car",
+			APIMode:                "openai_images",
+			ReferenceImageDataURLs: []string{"data:image/png;base64," + b64},
+		}, "")
+		if err != nil || !res.EditMode || !sawPath || !sawMultipart || !sawImagePart {
+			t.Fatalf("openai_images edit failed: err=%v path=%v mp=%v img=%v", err, sawPath, sawMultipart, sawImagePart)
+		}
+	})
+
+	// 4. GenerateImageChain skips text-only gemini_imagen when reference images are supplied
+	t.Run("chain_skips_text_only_imagen_for_edit", func(t *testing.T) {
+		var imagenHits, editHits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, ":predict") {
+				imagenHits++
+				http.Error(w, "should not call imagen for edit", http.StatusBadRequest)
+				return
+			}
+			editHits++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": b64}}}}}},
+			})
+		}))
+		defer srv.Close()
+
+		store, err := db.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		ctx := context.Background()
+
+		// Priority 1: text-only Imagen; Priority 2: edit-capable Gemini native image
+		_ = store.UpsertProvider(ctx, &db.Provider{
+			Kind: db.ProviderKindImage, Name: "Imagen-Only", Protocol: "gemini", BaseURL: srv.URL,
+			APIKeys: []string{"k1"}, Models: []string{"imagen-4.0-generate-001"}, Priority: 1, Enabled: true,
+		})
+		_ = store.UpsertProvider(ctx, &db.Provider{
+			Kind: db.ProviderKindImage, Name: "NanoBanana", Protocol: "gemini", BaseURL: srv.URL,
+			APIKeys: []string{"k2"}, Models: []string{"gemini-2.5-flash-image"}, Priority: 2, Enabled: true,
+		})
+
+		res, err := GenerateImageChain(ctx, store, NewCooldownTracker(), ImageGenRequest{
+			Prompt:          "在车上加一只猫",
+			ReferenceImages: []ReferenceImage{ref},
+		})
+		if err != nil || !res.EditMode || res.Provider != "NanoBanana" || imagenHits != 0 || editHits != 1 {
+			t.Fatalf("expected skip imagen -> NanoBanana, got err=%v res=%+v imagenHits=%d editHits=%d", err, res, imagenHits, editHits)
+		}
+	})
+}
+
+func TestGeminiNativeSearchFallback(t *testing.T) {
+	var sawGoogleSearch bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), `"googleSearch"`) {
+			sawGoogleSearch = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"parts": []any{map[string]any{"text": "2026年12月最新测试搜索结论：Gemini 原生搜索正常生效。"}},
+					},
+					"groundingMetadata": map[string]any{
+						"groundingChunks": []any{
+							map[string]any{"web": map[string]any{"title": "官方参考", "uri": "https://example.com/news"}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	_ = store.UpsertProvider(ctx, &db.Provider{
+		Kind: db.ProviderKindChat, Name: "Gemini-Main", Protocol: "gemini", BaseURL: srv.URL,
+		APIKeys: []string{"g-key"}, Models: []string{"gemini-2.5-flash"}, Priority: 1,
+		SupportsWebSearch: true, Enabled: true, IsActive: true,
+	})
+
+	cfg := &config.Config{DataDir: dataDir, ToolWebSearchEnabled: true}
+	reg := tools.NewRegistry(store, cfg)
+	_ = NewOrchestrator(store, cfg, nil, reg)
+
+	tool, ok := reg.Get("web_search")
+	if !ok {
+		t.Fatal("web_search tool not registered")
+	}
+	out, err := tool.Run(ctx, tools.ExecContext{}, map[string]any{"query": "今天重要新闻"})
+	if err != nil {
+		t.Fatalf("web_search via Gemini native failed: %v", err)
+	}
+	m, ok := out.(map[string]any)
+	if !ok || m["engine"] != "gemini_google_search" || !sawGoogleSearch {
+		t.Fatalf("expected gemini_google_search result, got saw=%v out=%#v", sawGoogleSearch, out)
 	}
 }

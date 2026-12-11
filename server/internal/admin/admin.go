@@ -841,12 +841,13 @@ func (s *Server) handleTTSPreview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleImagePreview(w http.ResponseWriter, r *http.Request) {
 	var req gemini.ImageGenRequest
-	if err := decodeJSON(r, &req); err != nil {
+	defer r.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(r.Body, 24<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
-		writeErr(w, http.StatusBadRequest, "请输入画面描述提示词")
+		writeErr(w, http.StatusBadRequest, "请输入画面描述或改图指令")
 		return
 	}
 	res, err := gemini.GenerateImageChain(r.Context(), s.store, s.cooldown, req)
@@ -871,6 +872,7 @@ func (s *Server) handleImagePreview(w http.ResponseWriter, r *http.Request) {
 		"provider":       res.Provider,
 		"model":          res.Model,
 		"api_mode":       res.APIMode,
+		"edit_mode":      res.EditMode,
 		"size":           res.Size,
 		"latency_ms":     res.LatencyMS,
 		"cost_usd":       res.CostUSD,

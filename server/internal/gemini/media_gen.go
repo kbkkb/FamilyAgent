@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -473,14 +475,23 @@ func wrapPCM16AsWAV(pcm []byte, sampleRate, channels int) []byte {
 	return out
 }
 
-// --- Unified Multi-Protocol Image Generation ---
+// --- Unified Multi-Protocol Image Generation & Editing ---
+
+type ReferenceImage struct {
+	ID       string `json:"id,omitempty"`
+	Data     []byte `json:"-"`
+	MIMEType string `json:"mime_type,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
 
 type ImageGenRequest struct {
-	Prompt      string `json:"prompt"`
-	Size        string `json:"size,omitempty"`
-	Quality     string `json:"quality,omitempty"`
-	AspectRatio string `json:"aspect_ratio,omitempty"`
-	APIMode     string `json:"api_mode,omitempty"`
+	Prompt                 string           `json:"prompt"`
+	Size                   string           `json:"size,omitempty"`
+	Quality                string           `json:"quality,omitempty"`
+	AspectRatio            string           `json:"aspect_ratio,omitempty"`
+	APIMode                string           `json:"api_mode,omitempty"`
+	ReferenceImages        []ReferenceImage `json:"-"`
+	ReferenceImageDataURLs []string         `json:"reference_images,omitempty"`
 }
 
 type ImageGenResult struct {
@@ -491,8 +502,71 @@ type ImageGenResult struct {
 	Model         string
 	APIMode       string
 	Size          string
+	EditMode      bool
 	LatencyMS     int64
 	CostUSD       float64
+}
+
+func SupportsImageEditing(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "gemini_generate_content", "openai_chat", "openai_images":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeReferenceImages(in ImageGenRequest) ([]ReferenceImage, error) {
+	out := make([]ReferenceImage, 0, len(in.ReferenceImages)+len(in.ReferenceImageDataURLs))
+	for _, r := range in.ReferenceImages {
+		if len(r.Data) == 0 {
+			continue
+		}
+		if len(r.Data) > maxGeneratedImageBytes {
+			return nil, errors.New("参考图片超过 16MB 大小限制")
+		}
+		mt, _, err := normalizeImageMIMEAndExt(r.MIMEType, r.Data)
+		if err != nil {
+			continue
+		}
+		out = append(out, ReferenceImage{
+			ID:       r.ID,
+			Data:     r.Data,
+			MIMEType: mt,
+			Filename: r.Filename,
+		})
+		if len(out) >= 4 {
+			break
+		}
+	}
+	for _, rawRef := range in.ReferenceImageDataURLs {
+		if len(out) >= 4 {
+			break
+		}
+		s := strings.TrimSpace(rawRef)
+		if s == "" {
+			continue
+		}
+		mtHint := ""
+		if strings.HasPrefix(strings.ToLower(s), "data:") {
+			if semi := strings.Index(s, ";"); semi > 5 {
+				mtHint = s[5:semi]
+			}
+		}
+		raw, err := decodeBase64Flexible(s)
+		if err != nil || len(raw) == 0 {
+			return nil, errors.New("无法解析上传的参考图片数据")
+		}
+		if len(raw) > maxGeneratedImageBytes {
+			return nil, errors.New("参考图片超过 16MB 大小限制")
+		}
+		mt, _, err := normalizeImageMIMEAndExt(mtHint, raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ReferenceImage{Data: raw, MIMEType: mt, Filename: "reference"})
+	}
+	return out, nil
 }
 
 func ResolveImageAPIMode(protocol, baseURL, model, explicitMode string) string {
@@ -527,12 +601,19 @@ func GenerateImageChain(ctx context.Context, store *db.Store, cooldown *Cooldown
 	if prompt == "" {
 		return nil, errors.New("prompt is required")
 	}
+	refs, err := normalizeReferenceImages(req)
+	if err != nil {
+		return nil, err
+	}
+	isEdit := len(refs) > 0
+
 	providers, err := store.ListEnabledProvidersByKind(ctx, db.ProviderKindImage)
 	if err != nil || len(providers) == 0 {
 		return nil, errors.New("尚未配置启用的图像生成供应商，请在管理后台 → 模型与路由 → 图像生成中添加")
 	}
 	proxyURL := store.GetSettingString(ctx, "http_proxy_url", "")
 	var attemptErrs []string
+	skippedTextOnly := 0
 
 	for _, prov := range providers {
 		models := prov.Models
@@ -545,8 +626,9 @@ func GenerateImageChain(ctx context.Context, store *db.Store, cooldown *Cooldown
 		} else if len(keys) == 0 {
 			keys = []string{""}
 		}
+		// During image-to-image editing, keep original image proportions unless caller explicitly requested a size/aspect ratio.
 		size := strings.TrimSpace(req.Size)
-		if size == "" {
+		if size == "" && !isEdit {
 			size = prov.ExtraString("default_size", "1024x1024")
 		}
 		quality := strings.TrimSpace(req.Quality)
@@ -554,7 +636,7 @@ func GenerateImageChain(ctx context.Context, store *db.Store, cooldown *Cooldown
 			quality = prov.ExtraString("default_quality", "")
 		}
 		ratio := strings.TrimSpace(req.AspectRatio)
-		if ratio == "" {
+		if ratio == "" && !isEdit {
 			ratio = prov.ExtraString("default_aspect_ratio", sizeToAspectRatio(size))
 		}
 		explicitMode := strings.TrimSpace(req.APIMode)
@@ -563,14 +645,20 @@ func GenerateImageChain(ctx context.Context, store *db.Store, cooldown *Cooldown
 		}
 
 		for _, model := range models {
+			resolvedMode := ResolveImageAPIMode(prov.Protocol, prov.BaseURL, model, explicitMode)
+			if isEdit && !SupportsImageEditing(resolvedMode) {
+				skippedTextOnly++
+				continue
+			}
 			modelBad := false
 			for _, key := range keys {
 				res, callErr := GenerateImageSingle(ctx, prov.Protocol, prov.BaseURL, key, model, ImageGenRequest{
-					Prompt:      prompt,
-					Size:        size,
-					Quality:     quality,
-					AspectRatio: ratio,
-					APIMode:     explicitMode,
+					Prompt:          prompt,
+					Size:            size,
+					Quality:         quality,
+					AspectRatio:     ratio,
+					APIMode:         explicitMode,
+					ReferenceImages: refs,
 				}, proxyURL)
 				if callErr == nil {
 					if cooldown != nil {
@@ -578,6 +666,7 @@ func GenerateImageChain(ctx context.Context, store *db.Store, cooldown *Cooldown
 					}
 					res.Provider = prov.Name
 					res.Size = size
+					res.EditMode = isEdit
 					res.CostUSD = prov.EffectiveImagePrice(model)
 					return res, nil
 				}
@@ -595,10 +684,16 @@ func GenerateImageChain(ctx context.Context, store *db.Store, cooldown *Cooldown
 			}
 		}
 	}
+	if len(attemptErrs) == 0 && skippedTextOnly > 0 {
+		return nil, errors.New("当前启用的生图通道均为纯文生图模式（gemini_imagen），不支持保留原图改图；请在管理后台 → 模型与路由 → 图像生成 中启用 Gemini 原生生图（如 gemini-2.5-flash-image / nano-banana）或 OpenAI 兼容改图模型")
+	}
 	if len(attemptErrs) > 1 {
 		return nil, fmt.Errorf("已尝试 %d 个生图通道均失败，最后报错：%s", len(attemptErrs), attemptErrs[len(attemptErrs)-1])
 	}
-	return nil, errors.New(attemptErrs[0])
+	if len(attemptErrs) == 1 {
+		return nil, errors.New(attemptErrs[0])
+	}
+	return nil, errors.New("未找到可用的生图模型")
 }
 
 func sizeToAspectRatio(size string) string {
@@ -622,7 +717,15 @@ func GenerateImageSingle(ctx context.Context, protocol, baseURL, apiKey, model s
 	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(model) == "" {
 		return nil, errors.New("base_url and model are required")
 	}
+	refs, err := normalizeReferenceImages(req)
+	if err != nil {
+		return nil, err
+	}
+	req.ReferenceImages = refs
 	mode := ResolveImageAPIMode(protocol, baseURL, model, req.APIMode)
+	if len(refs) > 0 && !SupportsImageEditing(mode) {
+		return nil, fmt.Errorf("生图模式 %s 仅支持纯文生图，不支持参考原图编辑", mode)
+	}
 	start := time.Now()
 	httpCli := NewHTTPClient(proxyURL, 90*time.Second)
 
@@ -630,7 +733,6 @@ func GenerateImageSingle(ctx context.Context, protocol, baseURL, apiKey, model s
 		rawImg  []byte
 		imgMIME string
 		revised string
-		err     error
 	)
 	switch mode {
 	case "gemini_generate_content":
@@ -640,7 +742,11 @@ func GenerateImageSingle(ctx context.Context, protocol, baseURL, apiKey, model s
 	case "openai_chat":
 		rawImg, imgMIME, revised, err = callOpenAIChatImage(ctx, httpCli, baseURL, apiKey, model, req)
 	default:
-		rawImg, imgMIME, revised, err = callOpenAIImages(ctx, httpCli, baseURL, apiKey, model, req)
+		if len(refs) > 0 {
+			rawImg, imgMIME, revised, err = callOpenAIImageEdit(ctx, httpCli, baseURL, apiKey, model, req)
+		} else {
+			rawImg, imgMIME, revised, err = callOpenAIImages(ctx, httpCli, baseURL, apiKey, model, req)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -656,8 +762,41 @@ func GenerateImageSingle(ctx context.Context, protocol, baseURL, apiKey, model s
 		Model:         model,
 		APIMode:       mode,
 		Size:          req.Size,
+		EditMode:      len(refs) > 0,
 		LatencyMS:     time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func parseOpenAIImageResponse(ctx context.Context, cli *http.Client, respBytes []byte) ([]byte, string, string, error) {
+	var parsed struct {
+		Data []struct {
+			B64JSON       string `json:"b64_json"`
+			URL           string `json:"url"`
+			RevisedPrompt string `json:"revised_prompt"`
+		} `json:"data"`
+		Images []struct {
+			URL string `json:"url"`
+		} `json:"images"` // SiliconFlow alternate key fallback
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, "", "", fmt.Errorf("parse image response: %w", err)
+	}
+	if len(parsed.Data) > 0 {
+		item := parsed.Data[0]
+		if strings.TrimSpace(item.B64JSON) != "" {
+			raw, err := decodeBase64Flexible(item.B64JSON)
+			return raw, "", strings.TrimSpace(item.RevisedPrompt), err
+		}
+		if strings.TrimSpace(item.URL) != "" {
+			raw, mt, err := fetchImageRef(ctx, cli, item.URL)
+			return raw, mt, strings.TrimSpace(item.RevisedPrompt), err
+		}
+	}
+	if len(parsed.Images) > 0 && strings.TrimSpace(parsed.Images[0].URL) != "" {
+		raw, mt, err := fetchImageRef(ctx, cli, parsed.Images[0].URL)
+		return raw, mt, "", err
+	}
+	return nil, "", "", errors.New("upstream returned no image data")
 }
 
 func callOpenAIImages(ctx context.Context, cli *http.Client, baseURL, apiKey, model string, in ImageGenRequest) ([]byte, string, string, error) {
@@ -694,35 +833,70 @@ func callOpenAIImages(ctx context.Context, cli *http.Client, baseURL, apiKey, mo
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, trimErrText(respBytes))
 	}
-	var parsed struct {
-		Data []struct {
-			B64JSON       string `json:"b64_json"`
-			URL           string `json:"url"`
-			RevisedPrompt string `json:"revised_prompt"`
-		} `json:"data"`
-		Images []struct {
-			URL string `json:"url"`
-		} `json:"images"` // SiliconFlow alternate key fallback
+	return parseOpenAIImageResponse(ctx, cli, respBytes)
+}
+
+func callOpenAIImageEdit(ctx context.Context, cli *http.Client, baseURL, apiKey, model string, in ImageGenRequest) ([]byte, string, string, error) {
+	ep := openAIEndpoint(baseURL, "/images/edits")
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("model", model)
+	_ = mw.WriteField("prompt", in.Prompt)
+	_ = mw.WriteField("n", "1")
+	if strings.TrimSpace(in.Size) != "" {
+		_ = mw.WriteField("size", strings.TrimSpace(in.Size))
 	}
-	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return nil, "", "", fmt.Errorf("parse image response: %w", err)
+	if strings.TrimSpace(in.Quality) != "" {
+		_ = mw.WriteField("quality", strings.TrimSpace(in.Quality))
 	}
-	if len(parsed.Data) > 0 {
-		item := parsed.Data[0]
-		if strings.TrimSpace(item.B64JSON) != "" {
-			raw, err := decodeBase64Flexible(item.B64JSON)
-			return raw, "", strings.TrimSpace(item.RevisedPrompt), err
+	fieldName := "image"
+	if len(in.ReferenceImages) > 1 {
+		fieldName = "image[]"
+	}
+	for i, ref := range in.ReferenceImages {
+		ext := ".png"
+		switch ref.MIMEType {
+		case "image/jpeg":
+			ext = ".jpg"
+		case "image/webp":
+			ext = ".webp"
 		}
-		if strings.TrimSpace(item.URL) != "" {
-			raw, mt, err := fetchImageRef(ctx, cli, item.URL)
-			return raw, mt, strings.TrimSpace(item.RevisedPrompt), err
+		fname := fmt.Sprintf("ref_%d%s", i+1, ext)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, fname))
+		h.Set("Content-Type", ref.MIMEType)
+		part, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if _, err := part.Write(ref.Data); err != nil {
+			return nil, "", "", err
 		}
 	}
-	if len(parsed.Images) > 0 && strings.TrimSpace(parsed.Images[0].URL) != "" {
-		raw, mt, err := fetchImageRef(ctx, cli, parsed.Images[0].URL)
-		return raw, mt, "", err
+	if err := mw.Close(); err != nil {
+		return nil, "", "", err
 	}
-	return nil, "", "", errors.New("upstream returned no image data")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, &buf)
+	if err != nil {
+		return nil, "", "", err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 24*1024*1024))
+	if err != nil {
+		return nil, "", "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, trimErrText(respBytes))
+	}
+	return parseOpenAIImageResponse(ctx, cli, respBytes)
 }
 
 func callOpenAIChatImage(ctx context.Context, cli *http.Client, baseURL, apiKey, model string, in ImageGenRequest) ([]byte, string, string, error) {
@@ -731,11 +905,24 @@ func callOpenAIChatImage(ctx context.Context, cli *http.Client, baseURL, apiKey,
 	if strings.TrimSpace(in.AspectRatio) != "" {
 		prompt = fmt.Sprintf("%s (aspect ratio %s)", prompt, strings.TrimSpace(in.AspectRatio))
 	}
+	var msgContent any = prompt
+	if len(in.ReferenceImages) > 0 {
+		parts := make([]map[string]any, 0, len(in.ReferenceImages)+1)
+		for _, ref := range in.ReferenceImages {
+			dataURL := fmt.Sprintf("data:%s;base64,%s", ref.MIMEType, base64.StdEncoding.EncodeToString(ref.Data))
+			parts = append(parts, map[string]any{
+				"type":      "image_url",
+				"image_url": map[string]any{"url": dataURL},
+			})
+		}
+		parts = append(parts, map[string]any{"type": "text", "text": prompt})
+		msgContent = parts
+	}
 	body := map[string]any{
 		"model":      model,
 		"modalities": []string{"image", "text"},
 		"messages": []map[string]any{
-			{"role": "user", "content": prompt},
+			{"role": "user", "content": msgContent},
 		},
 	}
 	rawBody, _ := json.Marshal(body)
@@ -842,9 +1029,19 @@ func callGeminiGenerateImage(ctx context.Context, cli *http.Client, baseURL, api
 	if ar := strings.TrimSpace(in.AspectRatio); ar != "" {
 		genCfg["imageConfig"] = map[string]any{"aspectRatio": ar}
 	}
+	parts := make([]map[string]any, 0, len(in.ReferenceImages)+1)
+	for _, ref := range in.ReferenceImages {
+		parts = append(parts, map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": ref.MIMEType,
+				"data":     base64.StdEncoding.EncodeToString(ref.Data),
+			},
+		})
+	}
+	parts = append(parts, map[string]any{"text": in.Prompt})
 	body := map[string]any{
 		"contents": []map[string]any{
-			{"role": "user", "parts": []map[string]any{{"text": in.Prompt}}},
+			{"role": "user", "parts": parts},
 		},
 		"generationConfig": genCfg,
 	}

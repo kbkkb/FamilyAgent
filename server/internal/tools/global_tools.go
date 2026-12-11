@@ -349,6 +349,15 @@ func (r *Registry) runWebSearch(ctx context.Context, _ ExecContext, args map[str
 	if searxURL := r.store.GetSettingString(ctx, "search_searxng_url", ""); searxURL != "" {
 		return r.searchSearXNG(ctx, searxURL, query)
 	}
+	// Priority 4: Gemini Native Google Search Grounding (zero extra search API key required!)
+	r.mu.RLock()
+	nativeFn := r.nativeSearchFn
+	r.mu.RUnlock()
+	if nativeFn != nil {
+		if res, err := nativeFn(ctx, query); err == nil && res != nil {
+			return res, nil
+		}
+	}
 	// Fallback: Free zero-key DuckDuckGo HTML lite search
 	return r.searchDuckDuckGoLite(ctx, query)
 }
@@ -481,7 +490,10 @@ func (r *Registry) searchDuckDuckGoLite(ctx context.Context, query string) (any,
 func (r *Registry) runCNTransitRoute(ctx context.Context, _ ExecContext, args map[string]any) (any, error) {
 	amapKey := r.store.GetSettingString(ctx, "amap_web_api_key", r.cfg.AmapWebAPIKey)
 	if amapKey == "" {
-		return map[string]any{"configured": false, "message": "未配置高德地图 Key，请在管理后台配置或改用通用联网搜索"}, nil
+		return map[string]any{
+			"configured": false,
+			"message":    "尚未配置高德 Web 服务 Key。请前往 Web 管理后台 → 工具与数据源（内附免费申请教程，创建 Key 时务必勾选「Web 服务」平台）配置，或改用通用联网搜索。",
+		}, nil
 	}
 	city := strArg(args, "city", "")
 	destCity := strArg(args, "destination_city", city)

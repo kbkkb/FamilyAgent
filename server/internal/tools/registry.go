@@ -50,12 +50,13 @@ type Registry struct {
 	proxyMu      sync.RWMutex
 	proxyURL     string
 	proxyClient  *http.Client
-	mu           sync.RWMutex
-	tools        map[string]*Tool
-	order        []string
-	fxCache      *fxMultiCache
-	weatherCache *weatherMultiCache
-	transitSvc   *transit.Service
+	mu             sync.RWMutex
+	tools          map[string]*Tool
+	order          []string
+	fxCache        *fxMultiCache
+	weatherCache   *weatherMultiCache
+	transitSvc     *transit.Service
+	nativeSearchFn func(ctx context.Context, query string) (any, error)
 }
 
 func NewRegistry(store *db.Store, cfg *config.Config) *Registry {
@@ -78,6 +79,15 @@ func (r *Registry) SetTransitService(ts *transit.Service) {
 	if ts != nil {
 		r.transitSvc = ts
 	}
+}
+
+// SetNativeSearchFunc registers an optional provider-native web search backend
+// (such as Gemini Google Search Grounding) used automatically when no dedicated
+// Tavily/Brave/SearXNG search key is configured.
+func (r *Registry) SetNativeSearchFunc(fn func(ctx context.Context, query string) (any, error)) {
+	r.mu.Lock()
+	r.nativeSearchFn = fn
+	r.mu.Unlock()
 }
 
 func (r *Registry) clientFor(ctx context.Context) *http.Client {

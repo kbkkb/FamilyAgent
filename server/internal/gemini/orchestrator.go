@@ -1,11 +1,14 @@
 package gemini
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +24,8 @@ const DefaultSystemPrompt = `你是 FamilyAgent，一个贴心、靠谱、回答
 1. 回答自然亲切、重点突出、适合手机屏幕快速阅读；涉及天气、汇率、交通班次或路线时，先用 1~2 句话给出直接结论和建议，再用简洁条目列出关键数据，避免堆砌多层冗长标题。
 2. 优先结合提供的【家庭共享记忆】理解简称（如常用住处、偏好、常去地点等）。
 3. 当用户询问全球任意城市的天气、货币汇率、实时公共交通/路线/新闻动态、全国火车余票、设闹钟或地图导航时，主动调用对应工具或联网搜索获取真实最新信息，禁止编造实时数据。
-4. 遇到购票需求仅负责查询车次与整理清晰摘要，不要求用户输入银行卡密码或身份证号。`
+4. 当用户要求画图，或发送照片要求改图/P图/局部添加或替换元素，或追问修改刚才生成的图片时，直接调用 generate_image 工具（支持原图编辑与多轮续改）；改图时保留原图主体、颜色和背景，在 prompt 中精准描述要修改的局部细节。
+5. 遇到购票需求仅负责查询车次与整理清晰摘要，不要求用户输入银行卡密码或身份证号。`
 
 const DefaultVoiceCallPrompt = `当前处于【免提电话语音对话模式】。请务必用极简、自然、适合直接朗读的口语回答（一般控制在 1~3 句、30~80 字内），禁止使用 Markdown 符号、表格、项目符号或网址链接。`
 
@@ -88,6 +92,7 @@ type pendingTurn struct {
 	ExpectedCalls  []FunctionCall
 	ToolLogs        []ToolLogEntry
 	mediaMu         sync.Mutex
+	UserInputImages []ReferenceImage
 	GeneratedImages []GeneratedImageMeta
 	PromptTokens    int
 	OutputTokens    int
@@ -108,7 +113,7 @@ type Orchestrator struct {
 }
 
 func NewOrchestrator(store *db.Store, cfg *config.Config, q *quota.Guard, reg *tools.Registry) *Orchestrator {
-	return &Orchestrator{
+	o := &Orchestrator{
 		store:    store,
 		cfg:      cfg,
 		quota:    q,
@@ -117,6 +122,10 @@ func NewOrchestrator(store *db.Store, cfg *config.Config, q *quota.Guard, reg *t
 		pending:  make(map[string]*pendingTurn),
 		profBusy: make(map[string]bool),
 	}
+	if reg != nil {
+		reg.SetNativeSearchFunc(o.RunGeminiNativeSearch)
+	}
+	return o
 }
 
 func (o *Orchestrator) ResolveProviderChain(ctx context.Context) ([]db.Provider, error) {
@@ -221,12 +230,20 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 		if m.Role == "assistant" {
 			role = "model"
 		}
-		if strings.TrimSpace(m.Content) == "" {
+		txt := strings.TrimSpace(m.Content)
+		if hint := historyMediaEditHint(m.MediaMetaJSON); hint != "" {
+			if txt != "" {
+				txt += "\n" + hint
+			} else {
+				txt = hint
+			}
+		}
+		if txt == "" {
 			continue
 		}
 		contents = append(contents, Content{
 			Role:  role,
-			Parts: []Part{{Text: m.Content}},
+			Parts: []Part{{Text: txt}},
 		})
 	}
 
@@ -271,14 +288,16 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 	}
 
 	var userParts []Part
+	var userInputImages []ReferenceImage
 	mediaMeta := make([]map[string]any, 0, len(in.Media))
 	for _, med := range in.Media {
-		mediaMeta = append(mediaMeta, map[string]any{
-			"filename":  med.Filename,
-			"mime_type": med.MIMEType,
-			"size":      med.Size,
-		})
-		if strings.HasPrefix(strings.ToLower(med.MIMEType), "video/") {
+		lowerMIME := strings.ToLower(strings.TrimSpace(med.MIMEType))
+		if strings.HasPrefix(lowerMIME, "video/") {
+			mediaMeta = append(mediaMeta, map[string]any{
+				"filename":  med.Filename,
+				"mime_type": med.MIMEType,
+				"size":      med.Size,
+			})
 			_ = sink.SendEvent("status", map[string]any{"message": "正在上传并解析短视频，请稍候..."})
 			up, err := videoCli.UploadFileStream(ctx, med.MIMEType, med.Filename, med.Reader, med.Size)
 			if err != nil {
@@ -289,12 +308,46 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 			userParts = append(userParts, Part{
 				FileData: &FileData{MIMEType: up.MIMEType, FileURI: up.URI},
 			})
-		} else if strings.HasPrefix(strings.ToLower(med.MIMEType), "text/") || strings.EqualFold(med.MIMEType, "application/json") {
+		} else if strings.HasPrefix(lowerMIME, "text/") || strings.EqualFold(med.MIMEType, "application/json") {
+			mediaMeta = append(mediaMeta, map[string]any{
+				"filename":  med.Filename,
+				"mime_type": med.MIMEType,
+				"size":      med.Size,
+			})
 			docText := truncateRunes(string(med.Bytes), 18000)
 			userParts = append(userParts, Part{
 				Text: fmt.Sprintf("【附件文档：%s】\n%s", med.Filename, docText),
 			})
+		} else if strings.HasPrefix(lowerMIME, "image/") && len(med.Bytes) > 0 {
+			entry := map[string]any{
+				"kind":      "user_image",
+				"filename":  med.Filename,
+				"mime_type": med.MIMEType,
+				"size":      med.Size,
+			}
+			normMIME := med.MIMEType
+			savedID := ""
+			if id, nm, err := SaveGeneratedImage(o.cfg.DataDir, in.FamilyID, med.MIMEType, med.Bytes); err == nil {
+				savedID = id
+				normMIME = nm
+				entry["id"] = id
+				entry["url"] = "/api/v1/generated/" + id
+				entry["mime_type"] = nm
+			}
+			mediaMeta = append(mediaMeta, entry)
+			userInputImages = append(userInputImages, ReferenceImage{
+				ID:       savedID,
+				Data:     med.Bytes,
+				MIMEType: normMIME,
+				Filename: med.Filename,
+			})
+			userParts = append(userParts, InlineMediaPart(normMIME, med.Bytes))
 		} else {
+			mediaMeta = append(mediaMeta, map[string]any{
+				"filename":  med.Filename,
+				"mime_type": med.MIMEType,
+				"size":      med.Size,
+			})
 			userParts = append(userParts, InlineMediaPart(med.MIMEType, med.Bytes))
 		}
 	}
@@ -327,17 +380,18 @@ func (o *Orchestrator) RunTurn(ctx context.Context, in ChatInput, sink EventSink
 	sysPrompt := o.buildSystemPrompt(ctx, in.FamilyID, in.UserID, in.Region, in.VoiceCallMode)
 
 	pt := &pendingTurn{
-		UserID:         in.UserID,
-		FamilyID:       in.FamilyID,
-		ConversationID: convID,
-		IsNewConv:      isNewConv,
-		FirstUserText:  text,
-		Providers:      chain,
-		HasVideo:       hasVideo,
-		SystemPrompt:   sysPrompt,
-		Location:       in.Region,
-		WebSearchOnly:  in.WebSearchOnly,
-		Contents:       contents,
+		UserID:          in.UserID,
+		FamilyID:        in.FamilyID,
+		ConversationID:  convID,
+		IsNewConv:       isNewConv,
+		FirstUserText:   text,
+		Providers:       chain,
+		HasVideo:        hasVideo,
+		SystemPrompt:    sysPrompt,
+		Location:        in.Region,
+		WebSearchOnly:   in.WebSearchOnly,
+		Contents:        contents,
+		UserInputImages: userInputImages,
 	}
 	if videoProvider != nil {
 		// Pin to the Gemini provider/key that owns the uploaded fileUri
@@ -396,21 +450,26 @@ func (o *Orchestrator) runToolLoop(ctx context.Context, pt *pendingTurn, sink Ev
 	if IsImageGenEnabled(ctx, o.store) {
 		decls = append(decls, tools.Declaration{
 			Name:        "generate_image",
-			Description: "根据用户描述生成一张原创图片或插画（仅当用户明确要求画图、生成图片、做海报/头像/示意图时调用）。建议将 prompt 润色为清晰具体的画面描述。",
+			Description: "生成原创图片，或基于用户上传的原图 / 本对话中上一张图片进行精准局部编辑（图生图 / AI P图，可原样保留原图主体、颜色与背景）。仅当用户明确要求画图、P图或修改图片时调用。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"prompt": map[string]any{
 						"type":        "string",
-						"description": "详细的画面描述提示词，包含主体、风格、光线、构图等细节。",
+						"description": "若是基于原图改图，请写清晰的编辑指令（明确强调保留原图的主体外观、颜色、角度、光线和背景，只描述需要新增或修改的局部细节）；若是纯文生图，请写完整的画面描述。",
+					},
+					"reference_source": map[string]any{
+						"type":        "string",
+						"enum":        []string{"auto", "current_upload", "latest_image", "latest_generated", "latest_user_image", "none"},
+						"description": "参考原图来源：auto（默认，若本轮用户上传了照片则自动基于原图编辑，否则纯文生图）；latest_image（继续修改本对话最近一张图，用于多轮连续改图）；latest_user_image（回到用户发过的最新原图重新编辑）；latest_generated（基于最近一次生成图修改）；none（忽略所有图片，强制从零文生图）。",
 					},
 					"aspect_ratio": map[string]any{
 						"type":        "string",
-						"description": "可选画幅比例，例如 1:1、16:9、9:16、4:3、3:4。",
+						"description": "可选画幅比例（如 1:1、16:9、9:16、4:3、3:4）。改图时若用户未要求更改比例，务必留空以保持原图比例。",
 					},
 					"size": map[string]any{
 						"type":        "string",
-						"description": "可选像素尺寸，例如 1024x1024、1536x1024、1024x1536。",
+						"description": "可选像素尺寸（如 1024x1024、1536x1024、1024x1536）。改图时若用户未要求更改尺寸请留空。",
 					},
 				},
 				"required": []string{"prompt"},
@@ -617,7 +676,12 @@ func (o *Orchestrator) invokeSingle(
 		return oai.StreamGenerate(ctx, model, pt.SystemPrompt, pt.Contents, decls, onDelta)
 	}
 	gCli := NewClient(prov.BaseURL, apiKey, proxyURL)
-	toolsPayload := BuildToolsPayload(decls, webSearchOn && prov.SupportsWebSearch, pt.WebSearchOnly)
+	// When WebSearchOnly is toggled on, call Gemini's native googleSearch grounding directly in a single pass.
+	// In normal chat with function calling, omit redundant googleSearch from the same tools payload to avoid
+	// Gemini 2.0/2.5/proxy 400 multi-tool conflicts — the web_search function tool automatically invokes
+	// Gemini native Google Search Grounding when no dedicated external search key is configured.
+	enableDirectGoogleSearch := pt.WebSearchOnly && webSearchOn && prov.SupportsWebSearch
+	toolsPayload := BuildToolsPayload(decls, enableDirectGoogleSearch, pt.WebSearchOnly)
 	req := GenerateRequest{
 		SystemInstruction: &Content{Parts: []Part{{Text: pt.SystemPrompt}}},
 		Contents:          pt.Contents,
@@ -668,7 +732,16 @@ func (o *Orchestrator) execCloudTools(ctx context.Context, pt *pendingTurn, call
 		go func(idx int, call FunctionCall) {
 			defer wg.Done()
 			if call.Name == "generate_image" {
-				_ = sink.SendEvent("tool_status", map[string]any{"tool": "generate_image", "message": "正在绘制图片，请稍候…"})
+				prompt, _ := call.Args["prompt"].(string)
+				size, _ := call.Args["size"].(string)
+				ratio, _ := call.Args["aspect_ratio"].(string)
+				refSource, _ := call.Args["reference_source"].(string)
+				refs := o.resolveReferenceImages(ctx, pt, refSource)
+				statusMsg := "正在绘制图片，请稍候…"
+				if len(refs) > 0 {
+					statusMsg = "正在基于原图编辑图片，请稍候…"
+				}
+				_ = sink.SendEvent("tool_status", map[string]any{"tool": "generate_image", "message": statusMsg})
 				if o.quota != nil {
 					if bst, berr := o.quota.CheckBudget(ctx, pt.FamilyID); berr == nil && !bst.Allowed {
 						logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Error: bst.BlockReason}
@@ -676,13 +749,11 @@ func (o *Orchestrator) execCloudTools(ctx context.Context, pt *pendingTurn, call
 						return
 					}
 				}
-				prompt, _ := call.Args["prompt"].(string)
-				size, _ := call.Args["size"].(string)
-				ratio, _ := call.Args["aspect_ratio"].(string)
 				imgRes, err := GenerateImageChain(ctx, o.store, o.Cooldown, ImageGenRequest{
-					Prompt:      prompt,
-					Size:        size,
-					AspectRatio: ratio,
+					Prompt:          prompt,
+					Size:            size,
+					AspectRatio:     ratio,
+					ReferenceImages: refs,
 				})
 				if err != nil {
 					logs[idx] = ToolLogEntry{Name: call.Name, Kind: "cloud", Args: call.Args, Error: err.Error()}
@@ -719,13 +790,19 @@ func (o *Orchestrator) execCloudTools(ctx context.Context, pt *pendingTurn, call
 				pt.GeneratedImages = append(pt.GeneratedImages, meta)
 				pt.mediaMu.Unlock()
 				_ = sink.SendEvent("image_generated", meta)
+				modeLabel := "text_to_image"
+				if imgRes.EditMode {
+					modeLabel = "image_edit"
+				}
 				respMap := map[string]any{
-					"generated": true,
-					"id":        imgID,
-					"model":     imgRes.Model,
-					"provider":  imgRes.Provider,
-					"cost_usd":  imgRes.CostUSD,
-					"note":      "图片已直接展示在用户的聊天气泡中，请用 1~2 句亲切简短的话介绍画面即可，不要输出图片 URL、Markdown 图片链接或 base64。",
+					"generated":       true,
+					"mode":            modeLabel,
+					"reference_count": len(refs),
+					"id":              imgID,
+					"model":           imgRes.Model,
+					"provider":        imgRes.Provider,
+					"cost_usd":        imgRes.CostUSD,
+					"note":            "图片已直接展示在用户的聊天气泡中，请用 1~2 句亲切简短的话介绍画面即可，不要输出图片 URL、Markdown 图片链接或 base64。",
 				}
 				if imgRes.RevisedPrompt != "" {
 					respMap["revised_prompt"] = imgRes.RevisedPrompt
@@ -978,4 +1055,303 @@ func deriveTitle(text string, mediaCount int) string {
 		return string(runes[:20]) + "…"
 	}
 	return s
+}
+
+func historyMediaEditHint(mediaMetaJSON string) string {
+	raw := strings.TrimSpace(mediaMetaJSON)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return ""
+	}
+	var items []struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return ""
+	}
+	hasGen, hasUser := false, false
+	for _, it := range items {
+		if it.ID == "" {
+			continue
+		}
+		switch it.Kind {
+		case "generated_image":
+			hasGen = true
+		case "user_image":
+			hasUser = true
+		}
+	}
+	switch {
+	case hasGen:
+		return "[本条消息已生成图片，若用户要求继续修改此图，请调用 generate_image 并设置 reference_source=\"latest_image\"]"
+	case hasUser:
+		return "[本条消息附带用户原图，若用户要求基于此原图编辑，请调用 generate_image 并设置 reference_source=\"latest_user_image\"]"
+	default:
+		return ""
+	}
+}
+
+// resolveReferenceImages selects reference image bytes for generate_image editing.
+func (o *Orchestrator) resolveReferenceImages(ctx context.Context, pt *pendingTurn, source string) []ReferenceImage {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "auto"
+	}
+	switch src {
+	case "none":
+		return nil
+	case "auto":
+		if len(pt.UserInputImages) > 0 {
+			return pt.UserInputImages
+		}
+		return nil
+	case "current_upload":
+		if len(pt.UserInputImages) > 0 {
+			return pt.UserInputImages
+		}
+		return o.loadLatestConversationImages(ctx, pt.FamilyID, pt.ConversationID, "user_image")
+	case "latest_user_image":
+		if len(pt.UserInputImages) > 0 {
+			return pt.UserInputImages
+		}
+		return o.loadLatestConversationImages(ctx, pt.FamilyID, pt.ConversationID, "user_image")
+	case "latest_generated":
+		pt.mediaMu.Lock()
+		nGen := len(pt.GeneratedImages)
+		var lastGenID string
+		if nGen > 0 {
+			lastGenID = pt.GeneratedImages[nGen-1].ID
+		}
+		pt.mediaMu.Unlock()
+		if lastGenID != "" {
+			if ref, ok := o.loadStoredImageRef(pt.FamilyID, lastGenID); ok {
+				return []ReferenceImage{ref}
+			}
+		}
+		return o.loadLatestConversationImages(ctx, pt.FamilyID, pt.ConversationID, "generated_image")
+	case "latest_image":
+		pt.mediaMu.Lock()
+		nGen := len(pt.GeneratedImages)
+		var lastGenID string
+		if nGen > 0 {
+			lastGenID = pt.GeneratedImages[nGen-1].ID
+		}
+		pt.mediaMu.Unlock()
+		if lastGenID != "" {
+			if ref, ok := o.loadStoredImageRef(pt.FamilyID, lastGenID); ok {
+				return []ReferenceImage{ref}
+			}
+		}
+		if len(pt.UserInputImages) > 0 {
+			return pt.UserInputImages
+		}
+		return o.loadLatestConversationImages(ctx, pt.FamilyID, pt.ConversationID, "")
+	default:
+		if len(pt.UserInputImages) > 0 {
+			return pt.UserInputImages
+		}
+		return nil
+	}
+}
+
+func (o *Orchestrator) loadStoredImageRef(familyID, imgID string) (ReferenceImage, bool) {
+	full, mimeType, err := ResolveGeneratedImagePath(o.cfg.DataDir, familyID, imgID)
+	if err != nil {
+		return ReferenceImage{}, false
+	}
+	raw, err := os.ReadFile(full)
+	if err != nil || len(raw) == 0 || len(raw) > maxGeneratedImageBytes {
+		return ReferenceImage{}, false
+	}
+	return ReferenceImage{ID: imgID, Data: raw, MIMEType: mimeType, Filename: imgID}, true
+}
+
+func (o *Orchestrator) loadLatestConversationImages(ctx context.Context, familyID, convID, wantKind string) []ReferenceImage {
+	if convID == "" || o.store == nil {
+		return nil
+	}
+	msgs, err := o.store.ListMessages(ctx, convID, 20)
+	if err != nil {
+		return nil
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		raw := strings.TrimSpace(msgs[i].MediaMetaJSON)
+		if raw == "" || raw == "[]" || raw == "null" {
+			continue
+		}
+		var items []struct {
+			Kind string `json:"kind"`
+			ID   string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			continue
+		}
+		var refs []ReferenceImage
+		for _, it := range items {
+			if it.ID == "" {
+				continue
+			}
+			if wantKind != "" && it.Kind != wantKind {
+				continue
+			}
+			if wantKind == "" && it.Kind != "generated_image" && it.Kind != "user_image" {
+				continue
+			}
+			if ref, ok := o.loadStoredImageRef(familyID, it.ID); ok {
+				refs = append(refs, ref)
+				if len(refs) >= 3 {
+					break
+				}
+			}
+		}
+		if len(refs) > 0 {
+			return refs
+		}
+	}
+	return nil
+}
+
+// RunGeminiNativeSearch performs a zero-extra-key Google Search Grounding query using any enabled
+// Gemini chat provider that has SupportsWebSearch enabled.
+func (o *Orchestrator) RunGeminiNativeSearch(ctx context.Context, query string) (any, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, errors.New("empty search query")
+	}
+	chain, err := o.ResolveProviderChain(ctx)
+	if err != nil {
+		return nil, err
+	}
+	proxyURL := o.store.GetSettingString(ctx, "http_proxy_url", "")
+	httpCli := NewHTTPClient(proxyURL, 25*time.Second)
+
+	var lastErr error
+	for _, prov := range chain {
+		if !strings.EqualFold(prov.Protocol, "gemini") || !prov.SupportsWebSearch {
+			continue
+		}
+		models := prov.Models
+		if len(models) == 0 && prov.DefaultModel != "" {
+			models = []string{prov.DefaultModel}
+		}
+		keys := o.Cooldown.OrderedKeys(prov.ID, prov.APIKeys)
+		for _, model := range models {
+			for _, key := range keys {
+				answer, sources, callErr := callGeminiGoogleSearch(ctx, httpCli, prov.BaseURL, key, model, q)
+				if callErr == nil && strings.TrimSpace(answer) != "" {
+					o.Cooldown.MarkHealthy(prov.ID, key)
+					return map[string]any{
+						"engine":   "gemini_google_search",
+						"provider": prov.Name,
+						"model":    model,
+						"query":    q,
+						"answer":   answer,
+						"sources":  sources,
+					}, nil
+				}
+				if callErr != nil {
+					lastErr = callErr
+					if isModelLevelError(callErr) {
+						break
+					}
+				}
+			}
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no enabled Gemini provider with web search support")
+}
+
+func callGeminiGoogleSearch(ctx context.Context, cli *http.Client, baseURL, apiKey, model, query string) (string, []map[string]string, error) {
+	ep := geminiModelEndpoint(baseURL, model, "generateContent")
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role": "user",
+				"parts": []map[string]any{
+					{"text": "请使用 Google 搜索查询以下问题，返回准确、最新的关键事实、日期与数据，简明扼要：\n" + query},
+				},
+			},
+		},
+		"tools": []map[string]any{
+			{"googleSearch": map[string]any{}},
+		},
+	}
+	rawBody, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(rawBody))
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("x-goog-api-key", strings.TrimSpace(apiKey))
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return "", nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", nil, fmt.Errorf("gemini search HTTP %d: %s", resp.StatusCode, trimErrText(respBytes))
+	}
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
+				} `json:"parts"`
+			} `json:"content"`
+			GroundingMetadata *struct {
+				GroundingChunks []struct {
+					Web *struct {
+						URI   string `json:"uri"`
+						Title string `json:"title"`
+					} `json:"web"`
+				} `json:"groundingChunks"`
+			} `json:"groundingMetadata"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return "", nil, err
+	}
+	if len(parsed.Candidates) == 0 {
+		return "", nil, errors.New("empty search candidates")
+	}
+	cand := parsed.Candidates[0]
+	var sb strings.Builder
+	for _, p := range cand.Content.Parts {
+		if p.Thought {
+			continue
+		}
+		sb.WriteString(p.Text)
+	}
+	sources := make([]map[string]string, 0)
+	if cand.GroundingMetadata != nil {
+		seen := map[string]struct{}{}
+		for _, ch := range cand.GroundingMetadata.GroundingChunks {
+			if ch.Web == nil || strings.TrimSpace(ch.Web.URI) == "" {
+				continue
+			}
+			u := strings.TrimSpace(ch.Web.URI)
+			if _, ok := seen[u]; ok {
+				continue
+			}
+			seen[u] = struct{}{}
+			sources = append(sources, map[string]string{
+				"title": strings.TrimSpace(ch.Web.Title),
+				"url":   u,
+			})
+			if len(sources) >= 6 {
+				break
+			}
+		}
+	}
+	return strings.TrimSpace(sb.String()), sources, nil
 }
