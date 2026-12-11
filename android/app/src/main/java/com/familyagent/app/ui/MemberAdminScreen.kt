@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -91,7 +92,9 @@ fun MemberAdminScreen(
     var pendingRevokeInvite by remember { mutableStateOf<InviteCodeItem?>(null) }
     var pendingPromoteMember by remember { mutableStateOf<FamilyMemberItem?>(null) }
     var pendingDisableMember by remember { mutableStateOf<FamilyMemberItem?>(null) }
+    var pendingDeleteMember by remember { mutableStateOf<FamilyMemberItem?>(null) }
     var pendingRevokeDevice by remember { mutableStateOf<FamilyDeviceItem?>(null) }
+    var pendingDeleteDevice by remember { mutableStateOf<FamilyDeviceItem?>(null) }
 
     LaunchedEffect(Unit) {
         vm.refreshAll()
@@ -184,6 +187,12 @@ fun MemberAdminScreen(
                             cm.setPrimaryClip(ClipData.newPlainText("FamilyAgentInvite", plain))
                             Toast.makeText(context, "已复制 8 位邀请码：$plain", Toast.LENGTH_SHORT).show()
                         },
+                        onCopyFull = { inv ->
+                            val text = buildInviteShareText(state.session.serverUrl, inv, ttlMinutes)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("FamilyAgentInviteFull", text))
+                            Toast.makeText(context, "已复制完整配对文案（含地址与一键链接）", Toast.LENGTH_SHORT).show()
+                        },
                         onShare = { inv ->
                             shareInvite(context, state.session.serverUrl, inv, ttlMinutes)
                         },
@@ -214,13 +223,24 @@ fun MemberAdminScreen(
                         onToggleDisabled = { member, disable ->
                             if (disable) pendingDisableMember = member
                             else vm.updateMemberPermissions(member.id, disabled = false)
-                        }
+                        },
+                        onIssueReloginCode = { member ->
+                            vm.createFamilyInvite(
+                                displayNameHint = member.displayName,
+                                role = member.role,
+                                ttlMinutes = ttlMinutes,
+                                targetUserId = member.id
+                            )
+                            selectedTab = 0
+                        },
+                        onRequestDelete = { pendingDeleteMember = it }
                     )
 
                     2 -> DevicesTabContent(
                         currentDeviceId = state.session.deviceId,
                         devices = state.familyDevices,
-                        onRequestRevoke = { pendingRevokeDevice = it }
+                        onRequestRevoke = { pendingRevokeDevice = it },
+                        onRequestDelete = { pendingDeleteDevice = it }
                     )
                 }
             }
@@ -309,6 +329,48 @@ fun MemberAdminScreen(
             dismissButton = { TextButton(onClick = { pendingRevokeDevice = null }) { Text("取消") } }
         )
     }
+
+    pendingDeleteMember?.let { member ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMember = null },
+            containerColor = Color(0xF5F7FAFE),
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("彻底删除该成员？", fontWeight = FontWeight.Bold) },
+            text = { Text("删除「${member.displayName}」将永久清除其全部对话记录、个人画像、公交收藏与绑定设备且不可恢复。\n若想保留历史记录请点「禁用」，或在电脑端 Web 后台先将其记录合并至其他成员。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.deleteFamilyMember(member.id)
+                        pendingDeleteMember = null
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.CoralEnd, contentColor = Color.White)
+                ) { Text("彻底删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDeleteMember = null }) { Text("取消") } }
+        )
+    }
+
+    pendingDeleteDevice?.let { dev ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteDevice = null },
+            containerColor = Color(0xF5F7FAFE),
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("删除该设备记录？", fontWeight = FontWeight.Bold) },
+            text = { Text("确认删除「${dev.userDisplayName}」的设备「${dev.deviceName}」吗？若该设备仍在登录将立即失效。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.deleteFamilyDevice(dev.id)
+                        pendingDeleteDevice = null
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.CoralEnd, contentColor = Color.White)
+                ) { Text("确认删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDeleteDevice = null }) { Text("取消") } }
+        )
+    }
 }
 
 @Composable
@@ -326,6 +388,7 @@ private fun InviteTabContent(
     invites: List<InviteCodeItem>,
     onCreate: () -> Unit,
     onCopy: (String) -> Unit,
+    onCopyFull: (InviteCodeItem) -> Unit,
     onShare: (InviteCodeItem) -> Unit,
     onRequestRevoke: (InviteCodeItem) -> Unit
 ) {
@@ -410,9 +473,13 @@ private fun InviteTabContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         GlassBadge(
-                            text = "一次性有效 · 免输横杠",
-                            containerColor = LiquidTokens.EmeraldSoft,
-                            contentColor = LiquidTokens.EmeraldLive
+                            text = if (latestInvite.targetUserId.isNotBlank()) {
+                                "换机重登码 · 恢复「${latestInvite.targetUserName.ifBlank { latestInvite.displayNameHint }}」原记录"
+                            } else {
+                                "一次性有效 · 免输横杠"
+                            },
+                            containerColor = if (latestInvite.targetUserId.isNotBlank()) LiquidTokens.SapphireSoft else LiquidTokens.EmeraldSoft,
+                            contentColor = if (latestInvite.targetUserId.isNotBlank()) LiquidTokens.SapphireText else LiquidTokens.EmeraldLive
                         )
                         Text(
                             text = latestInvite.code,
@@ -427,25 +494,34 @@ private fun InviteTabContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = LiquidTokens.InkSecondary
                         )
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = { onCopy(latestInvite.code) },
                                 shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("复制码")
+                                Text("复制 8 位码", fontSize = 13.sp)
                             }
-                            LiquidPrimaryButton(
-                                onClick = { onShare(latestInvite) },
-                                height = 40.dp,
+                            OutlinedButton(
+                                onClick = { onCopyFull(latestInvite) },
+                                shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("发给家人", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text("复制配对文案", fontSize = 13.sp)
                             }
+                        }
+                        LiquidPrimaryButton(
+                            onClick = { onShare(latestInvite) },
+                            height = 42.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("发给家人（系统分享）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -478,6 +554,13 @@ private fun InviteTabContent(
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(inv.code, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                if (inv.targetUserId.isNotBlank()) {
+                                    GlassBadge(
+                                        text = "重登",
+                                        containerColor = LiquidTokens.SapphireSoft,
+                                        contentColor = LiquidTokens.SapphireText
+                                    )
+                                }
                                 GlassBadge(
                                     text = if (inv.role == "admin") "管理员" else "成员",
                                     containerColor = if (inv.role == "admin") Color(0x26D97706) else Color(0x1F64748B),
@@ -522,7 +605,9 @@ private fun MembersTabContent(
     onToggleRole: (FamilyMemberItem, Boolean) -> Unit,
     onToggleCanInvite: (FamilyMemberItem, Boolean) -> Unit,
     onToggleCanEdit: (FamilyMemberItem, Boolean) -> Unit,
-    onToggleDisabled: (FamilyMemberItem, Boolean) -> Unit
+    onToggleDisabled: (FamilyMemberItem, Boolean) -> Unit,
+    onIssueReloginCode: (FamilyMemberItem) -> Unit,
+    onRequestDelete: (FamilyMemberItem) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -566,13 +651,32 @@ private fun MembersTabContent(
                             }
                         }
                         if (!locked) {
-                            TextButton(onClick = { onToggleDisabled(m, !m.disabled) }) {
-                                Text(
-                                    text = if (m.disabled) "恢复启用" else "禁用",
-                                    color = if (m.disabled) LiquidTokens.SapphireEnd else LiquidTokens.CoralEnd,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { onToggleDisabled(m, !m.disabled) }) {
+                                    Text(
+                                        text = if (m.disabled) "启用" else "禁用",
+                                        color = if (m.disabled) LiquidTokens.SapphireEnd else LiquidTokens.InkSecondary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                TextButton(onClick = { onRequestDelete(m) }) {
+                                    Text(
+                                        text = "删除",
+                                        color = LiquidTokens.CoralEnd,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
+                        }
+                    }
+
+                    if (!m.disabled && (!m.isPrimaryAdmin || isSelf)) {
+                        OutlinedButton(
+                            onClick = { onIssueReloginCode(m) },
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text("签发换机重登码（保留全部记录）", fontSize = 12.5.sp)
                         }
                     }
 
@@ -640,7 +744,8 @@ private fun MembersTabContent(
 private fun DevicesTabContent(
     currentDeviceId: String,
     devices: List<FamilyDeviceItem>,
-    onRequestRevoke: (FamilyDeviceItem) -> Unit
+    onRequestRevoke: (FamilyDeviceItem) -> Unit,
+    onRequestDelete: (FamilyDeviceItem) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -662,6 +767,9 @@ private fun DevicesTabContent(
                             if (isSelfDev) {
                                 GlassBadge(text = "本机", containerColor = LiquidTokens.SapphireSoft, contentColor = LiquidTokens.SapphireText)
                             }
+                            if (isRevoked) {
+                                GlassBadge(text = "已吊销", containerColor = LiquidTokens.CoralSoft, contentColor = LiquidTokens.CoralEnd)
+                            }
                         }
                         Text("成员：${d.userDisplayName.ifBlank { d.userId }}", style = MaterialTheme.typography.bodySmall, color = LiquidTokens.InkSecondary)
                         Text(
@@ -671,13 +779,23 @@ private fun DevicesTabContent(
                         )
                     }
                     when {
-                        isRevoked -> GlassBadge(text = "已吊销", containerColor = LiquidTokens.CoralSoft, contentColor = LiquidTokens.CoralEnd)
                         isSelfDev -> GlassBadge(text = "使用中", containerColor = LiquidTokens.EmeraldSoft, contentColor = LiquidTokens.EmeraldLive)
-                        else -> OutlinedButton(
-                            onClick = { onRequestRevoke(d) },
+                        isRevoked -> OutlinedButton(
+                            onClick = { onRequestDelete(d) },
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = LiquidTokens.CoralEnd)
-                        ) { Text("踢出") }
+                        ) { Text("删除") }
+                        else -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = { onRequestRevoke(d) },
+                                shape = RoundedCornerShape(999.dp)
+                            ) { Text("踢出") }
+                            OutlinedButton(
+                                onClick = { onRequestDelete(d) },
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = LiquidTokens.CoralEnd)
+                            ) { Text("删除") }
+                        }
                     }
                 }
             }
@@ -686,14 +804,27 @@ private fun DevicesTabContent(
     }
 }
 
-private fun shareInvite(context: Context, serverUrl: String, inv: InviteCodeItem, ttlMinutes: Int) {
+private fun buildInviteShareText(serverUrl: String, inv: InviteCodeItem, ttlMinutes: Int): String {
     val plain = inv.code.replace("-", "")
+    val cleanUrl = serverUrl.trim().trimEnd('/')
+    val deepLink = "familyagent://pair?server=${Uri.encode(cleanUrl)}&code=${Uri.encode(plain)}"
     val roleLabel = if (inv.role == "admin") "家庭管理员" else "家庭成员"
-    val hint = if (inv.displayNameHint.isNotBlank()) "${inv.displayNameHint}，" else ""
-    val text = "${hint}邀请你加入 FamilyAgent（身份：$roleLabel）：\n" +
-        "1. 服务器地址：$serverUrl\n" +
+    val header = if (inv.targetUserId.isNotBlank()) {
+        val targetName = inv.targetUserName.ifBlank { inv.displayNameHint }
+        "FamilyAgent 换机重登码（恢复原成员「$targetName」的全部记录与收藏）："
+    } else {
+        val hint = if (inv.displayNameHint.isNotBlank()) "${inv.displayNameHint}，" else ""
+        "${hint}邀请你加入 FamilyAgent（身份：$roleLabel）："
+    }
+    return "$header\n" +
+        "1. 服务器地址：$cleanUrl\n" +
         "2. 一次性邀请码：$plain（约 ${ttlMinutes} 分钟内有效，免输横杠）\n" +
-        "打开 App 填入以上两项即可绑定使用。"
+        "3. 一键配对链接：$deepLink\n" +
+        "复制本条消息后打开 FamilyAgent，点配对页「粘贴识别」即可自动填入。"
+}
+
+private fun shareInvite(context: Context, serverUrl: String, inv: InviteCodeItem, ttlMinutes: Int) {
+    val text = buildInviteShareText(serverUrl, inv, ttlMinutes)
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
         putExtra(Intent.EXTRA_TEXT, text)

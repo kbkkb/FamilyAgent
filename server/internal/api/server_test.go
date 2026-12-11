@@ -954,7 +954,7 @@ func TestMobileAdminInvitesAndPermissionGuardrails(t *testing.T) {
 		return resp
 	}
 
-	admTok, admUID, _ := redeemRole("手机管理员", "admin")
+	admTok, admUID, admDevID := redeemRole("手机管理员", "admin")
 	memTok, memUID, memDevID := redeemRole("普通成员", "member")
 
 	// 1. Plain member is forbidden from inviting or viewing members
@@ -1065,5 +1065,175 @@ func TestMobileAdminInvitesAndPermissionGuardrails(t *testing.T) {
 	_ = rAfterKick.Body.Close()
 	if rAfterKick.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected immediate 401 after device kick, got %d", rAfterKick.StatusCode)
+	}
+
+	// 7. Re-login invite for existing member restores conversations & preserves same user_id
+	memConv, err := store.CreateConversation(ctx, memUID, fam.ID, "重装前的老对话")
+	if err != nil {
+		t.Fatalf("seed conversation failed: %v", err)
+	}
+	rRelogin := doReq(http.MethodPost, "/api/v1/family/invites", admTok, fmt.Sprintf(`{"target_user_id":%q,"ttl_minutes":10}`, memUID))
+	if rRelogin.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 creating relogin invite, got %d", rRelogin.StatusCode)
+	}
+	var reloginInv db.InviteCode
+	_ = json.NewDecoder(rRelogin.Body).Decode(&reloginInv)
+	_ = rRelogin.Body.Close()
+	if reloginInv.TargetUserID != memUID {
+		t.Fatalf("expected target_user_id=%s, got %+v", memUID, reloginInv)
+	}
+
+	redeemRelogin, err := http.Post(ts.URL+"/api/v1/auth/redeem", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"invite_code":%q,"display_name":"新机误填","device_name":"NewPhone"}`, reloginInv.Code)))
+	if err != nil || redeemRelogin.StatusCode != http.StatusOK {
+		t.Fatalf("relogin redeem failed: err=%v status=%v", err, redeemRelogin)
+	}
+	var reloginAuth struct {
+		AccessToken string  `json:"access_token"`
+		DeviceID    string  `json:"device_id"`
+		User        db.User `json:"user"`
+	}
+	_ = json.NewDecoder(redeemRelogin.Body).Decode(&reloginAuth)
+	_ = redeemRelogin.Body.Close()
+	if reloginAuth.User.ID != memUID {
+		t.Fatalf("relogin must bind existing user %s, got new user %s", memUID, reloginAuth.User.ID)
+	}
+
+	rConvs := doReq(http.MethodGet, "/api/v1/conversations", reloginAuth.AccessToken, "")
+	convsRaw, _ := io.ReadAll(rConvs.Body)
+	_ = rConvs.Body.Close()
+	if !strings.Contains(string(convsRaw), memConv.ID) {
+		t.Fatalf("expected relogged-in device to see existing conversation %s, got %s", memConv.ID, string(convsRaw))
+	}
+
+	// Delegated non-admin member (can_invite=true) must NOT issue a relogin invite for another user
+	rReloginForbid := doReq(http.MethodPost, "/api/v1/family/invites", reloginAuth.AccessToken, fmt.Sprintf(`{"target_user_id":%q}`, admUID))
+	_ = rReloginForbid.Body.Close()
+	if rReloginForbid.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for delegated non-admin issuing relogin code, got %d", rReloginForbid.StatusCode)
+	}
+
+	// 8. Merge duplicate member's conversation into memUID & delete source atomically
+	dupInv, err := store.CreateInviteCode(ctx, fam.ID, "重复旧号", "member", primaryAdmin.ID, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupUser, _, err := store.RedeemInvite(ctx, dupInv.Code, "重复旧号", "OldPhone", "fp-old", "hash-old", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupConv, err := store.CreateConversation(ctx, dupUser.ID, fam.ID, "重复号里的记录")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed overlapping + unique transit favorites to verify deduplication during MergeUserData
+	if err := store.UpsertTransitFavorite(ctx, &db.TransitFavorite{
+		UserID: memUID, FamilyID: fam.ID, Kind: "stop", Provider: "kmb", City: "Hong Kong",
+		StopID: "STOP-1", StopName: "旺角站", Route: "1A", Direction: "O", ServiceType: "1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertTransitFavorite(ctx, &db.TransitFavorite{
+		UserID: dupUser.ID, FamilyID: fam.ID, Kind: "stop", Provider: "kmb", City: "Hong Kong",
+		StopID: "STOP-1", StopName: "旺角站", Route: "1A", Direction: "O", ServiceType: "1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertTransitFavorite(ctx, &db.TransitFavorite{
+		UserID: dupUser.ID, FamilyID: fam.ID, Kind: "stop", Provider: "kmb", City: "Hong Kong",
+		StopID: "STOP-2", StopName: "尖沙咀", Route: "2", Direction: "I", ServiceType: "1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mRes, err := store.MergeUserData(ctx, fam.ID, dupUser.ID, memUID, true)
+	if err != nil || mRes.Conversations != 1 || mRes.Favorites != 1 || !mRes.SourceDeleted {
+		t.Fatalf("merge failed (expected 1 unique favorite transferred): res=%+v err=%v", mRes, err)
+	}
+	mergedFavs, err := store.ListTransitFavorites(ctx, memUID)
+	if err != nil || len(mergedFavs) != 2 {
+		t.Fatalf("expected 2 deduplicated favorites on %s, got len=%d err=%v", memUID, len(mergedFavs), err)
+	}
+	if _, err := store.GetUserByID(ctx, dupUser.ID); err == nil {
+		t.Fatalf("expected merged source user %s to be deleted", dupUser.ID)
+	}
+	mergedConvs, err := store.ListConversationsForUser(ctx, memUID, 20)
+	if err != nil || len(mergedConvs) != 2 {
+		t.Fatalf("expected 2 merged conversations on %s (including %s), got %+v err=%v", memUID, dupConv.ID, mergedConvs, err)
+	}
+
+	// 9. Hard delete guardrails, physical deletion, and orphan generated-image cleanup
+	rDelSelf := doReq(http.MethodDelete, "/api/v1/family/members/"+admUID, admTok, "")
+	_ = rDelSelf.Body.Close()
+	if rDelSelf.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting self, got %d", rDelSelf.StatusCode)
+	}
+	rDelPrim := doReq(http.MethodDelete, "/api/v1/family/members/"+primaryAdmin.ID, admTok, "")
+	_ = rDelPrim.Body.Close()
+	if rDelPrim.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting primary admin, got %d", rDelPrim.StatusCode)
+	}
+	rDelSelfDev := doReq(http.MethodDelete, "/api/v1/family/devices/"+admDevID, admTok, "")
+	_ = rDelSelfDev.Body.Close()
+	if rDelSelfDev.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting current active device, got %d", rDelSelfDev.StatusCode)
+	}
+
+	rDelOldDev := doReq(http.MethodDelete, "/api/v1/family/devices/"+memDevID, admTok, "")
+	_ = rDelOldDev.Body.Close()
+	if rDelOldDev.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 physically deleting old device, got %d", rDelOldDev.StatusCode)
+	}
+	if _, err := store.GetDeviceByID(ctx, memDevID); err == nil {
+		t.Fatalf("expected deleted device %s to be removed from DB", memDevID)
+	}
+
+	// Seed 3 generated images: (1) owned by memUID, (2) owned by admUID, (3) in-flight unreferenced
+	tinyPNG := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1}
+	memImgID, _, err := gemini.SaveGeneratedImage(srv.cfg.DataDir, fam.ID, "image/png", tinyPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admImgID, _, err := gemini.SaveGeneratedImage(srv.cfg.DataDir, fam.ID, "image/png", tinyPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inflightImgID, _, err := gemini.SaveGeneratedImage(srv.cfg.DataDir, fam.ID, "image/png", tinyPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admConv, err := store.CreateConversation(ctx, admUID, fam.ID, "管理员图片会话")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddMessage(ctx, &db.Message{
+		ConversationID: memConv.ID, UserID: memUID, FamilyID: fam.ID, Role: "assistant", Content: "画好了",
+		MediaMetaJSON: fmt.Sprintf(`[{"kind":"generated_image","id":%q,"url":"/api/v1/generated/%s"}]`, memImgID, memImgID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddMessage(ctx, &db.Message{
+		ConversationID: admConv.ID, UserID: admUID, FamilyID: fam.ID, Role: "assistant", Content: "管理员的图",
+		MediaMetaJSON: fmt.Sprintf(`[{"kind":"generated_image","id":%q,"url":"/api/v1/generated/%s"}]`, admImgID, admImgID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rDelMem := doReq(http.MethodDelete, "/api/v1/family/members/"+memUID, admTok, "")
+	_ = rDelMem.Body.Close()
+	if rDelMem.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 physically deleting member, got %d", rDelMem.StatusCode)
+	}
+	if _, err := store.GetUserByID(ctx, memUID); err == nil {
+		t.Fatalf("expected deleted member %s to be removed from DB", memUID)
+	}
+	if _, _, err := gemini.ResolveGeneratedImagePath(srv.cfg.DataDir, fam.ID, memImgID); err == nil {
+		t.Fatalf("expected orphan image %s of deleted member to be removed from disk", memImgID)
+	}
+	if _, _, err := gemini.ResolveGeneratedImagePath(srv.cfg.DataDir, fam.ID, admImgID); err != nil {
+		t.Fatalf("active image %s of remaining admin must NOT be removed: %v", admImgID, err)
+	}
+	if _, _, err := gemini.ResolveGeneratedImagePath(srv.cfg.DataDir, fam.ID, inflightImgID); err != nil {
+		t.Fatalf("in-flight image %s must NOT be removed: %v", inflightImgID, err)
 	}
 }

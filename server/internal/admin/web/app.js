@@ -1243,15 +1243,104 @@ async function saveBudgetSection() {
 }
 
 // --- 6. Members, Devices & Invites ---
+function onInvTargetChanged() {
+  const isRelogin = !!$('invTarget').value;
+  $('invName').classList.toggle('hidden', isRelogin);
+  $('invRole').classList.toggle('hidden', isRelogin);
+  $('createInvBtn').textContent = isRelogin ? '生成重登码' : '生成邀请码';
+}
+
+function buildPairShareText(inv) {
+  const plain = String(inv.code || '').replace(/-/g, '');
+  const pubUrl = ($('publicAppUrl') && $('publicAppUrl').value.trim()) || (state.settings && state.settings.public_app_url) || '';
+  const cleanUrl = pubUrl.replace(/\/+$/, '');
+  const title = inv.target_user_id
+    ? `FamilyAgent 换机重登码（绑定原成员：${inv.target_user_name || inv.display_name_hint || ''}）`
+    : `FamilyAgent 家庭邀请码${inv.display_name_hint ? '（' + inv.display_name_hint + '）' : ''}`;
+  const lines = [title];
+  if (cleanUrl) {
+    lines.push(`服务器地址：${cleanUrl}`);
+  }
+  lines.push(`邀请码：${inv.code}（免横杠：${plain}）`);
+  if (cleanUrl) {
+    lines.push(`一键配对链接：familyagent://pair?server=${encodeURIComponent(cleanUrl)}&code=${encodeURIComponent(plain)}`);
+  }
+  lines.push('打开 FamilyAgent 配对页点击「粘贴识别」即可自动填入。');
+  return lines.join('\n');
+}
+
+function renderNewInviteBanner(inv) {
+  const plain = String(inv.code || '').replace(/-/g, '');
+  const shareText = buildPairShareText(inv);
+  const label = inv.target_user_id
+    ? `换机重登码 · 绑定原成员「${esc(inv.target_user_name || inv.display_name_hint || '')}」（对话与收藏完整保留）`
+    : '新成员邀请码';
+  $('newInviteBox').innerHTML = `
+    <div class="invite-banner">
+      <div>
+        <span class="muted-sm">${label}</span>
+        <div class="invite-code">${esc(inv.code)}</div>
+      </div>
+      <div class="row">
+        <span class="muted-sm">免横杠：<code>${esc(plain)}</code></span>
+        <button class="sm" onclick="copyText(${jsStr(plain)}, '已复制 8 位邀请码')">复制 8 位码</button>
+        <button class="sm pri" onclick="copyText(${jsStr(shareText)}, '已复制完整配对文案（手机可粘贴识别）')">复制配对文案</button>
+      </div>
+    </div>`;
+}
+
+async function copyText(text, okMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(okMsg || '已复制');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast(okMsg || '已复制');
+  }
+}
+
+async function savePublicAppUrl() {
+  const val = $('publicAppUrl').value.trim().replace(/\/+$/, '');
+  await api('/admin/api/settings', { method: 'PUT', body: JSON.stringify({ public_app_url: val }) });
+  if (state.settings) state.settings.public_app_url = val;
+  toast(val ? '手机访问地址已保存，生成邀请码时将自动附带一键链接' : '已清空手机访问地址');
+}
+
 async function loadMembersTab() {
   try {
-    const [u, d, inv] = await Promise.all([api('/admin/api/users'), api('/admin/api/devices'), api('/admin/api/invites')]);
+    const [u, d, inv] = await Promise.all([
+      api('/admin/api/users'),
+      api('/admin/api/devices'),
+      api('/admin/api/invites'),
+      loadSettingsCache(false)
+    ]);
     state.users = u.items || [];
+    if ($('publicAppUrl')) {
+      $('publicAppUrl').value = (state.settings && state.settings.public_app_url) || '';
+    }
+    const prevTarget = $('invTarget').value;
+    $('invTarget').innerHTML = '<option value="">新建家庭成员</option>' +
+      state.users.filter(x => !x.disabled).map(x =>
+        `<option value="${esc(x.id)}">重登：${esc(x.display_name)}${x.is_primary_admin ? '（主管理员）' : ''}</option>`
+      ).join('');
+    if ([...$('invTarget').options].some(o => o.value === prevTarget)) $('invTarget').value = prevTarget;
+    onInvTargetChanged();
+
     $('inviteBody').innerHTML = (inv.items || []).map(x => {
       const used = !!x.used_by;
       const roleTag = x.role === 'admin' ? '<span class="badge warn">管理员</span>' : '<span class="badge">成员</span>';
-      const act = used ? '<span class="muted-sm">—</span>' : `<button class="sm danger" onclick="revokeInvite('${esc(x.code)}')">撤销</button>`;
-      return `<tr><td><code>${esc(x.code)}</code></td><td>${esc(x.display_name_hint || '—')}</td><td>${roleTag}</td><td>${used ? '<span class="badge">已使用</span>' : '<span class="badge ok">待使用</span>'}</td><td class="muted num">${esc(x.expires_at).slice(0, 16).replace('T', ' ')}</td><td class="col-r">${act}</td></tr>`;
+      const targetTag = x.target_user_id
+        ? `<span class="badge accent">重登</span> ${esc(x.target_user_name || x.display_name_hint || x.target_user_id)}`
+        : esc(x.display_name_hint || '新成员');
+      const act = used
+        ? '<span class="muted-sm">—</span>'
+        : `<div class="row" style="justify-content:flex-end"><button class="sm" onclick="copyText(${jsStr(buildPairShareText(x))}, '已复制配对文案')">复制</button><button class="sm danger" onclick="revokeInvite(${jsStr(x.code)})">撤销</button></div>`;
+      return `<tr><td><code>${esc(x.code)}</code></td><td>${targetTag}</td><td>${roleTag}</td><td>${used ? '<span class="badge">已使用</span>' : '<span class="badge ok">待使用</span>'}</td><td class="muted num">${esc(x.expires_at).slice(0, 16).replace('T', ' ')}</td><td class="col-r">${act}</td></tr>`;
     }).join('') || '<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">暂无邀请码</td></tr>';
 
     $('userBody').innerHTML = state.users.map(x => {
@@ -1260,20 +1349,22 @@ async function loadMembersTab() {
       const permCell = isPrim
         ? '<span class="badge ok">主管理员（全部权限）</span>'
         : `<div class="row" style="gap:10px">
-            <select class="sm" style="width:104px" onchange="updateUserPerm('${esc(x.id)}', {role:this.value})">
+            <select class="sm" style="width:104px" onchange="updateUserPerm(${jsStr(x.id)}, {role:this.value})">
               <option value="member" ${!isAdm ? 'selected' : ''}>普通成员</option>
               <option value="admin" ${isAdm ? 'selected' : ''}>管理员</option>
             </select>
             <label class="row-nowrap muted-sm" style="gap:5px;cursor:pointer">
-              <input type="checkbox" style="width:15px;height:15px" ${(isAdm || x.can_invite) ? 'checked' : ''} ${isAdm ? 'disabled' : ''} onchange="updateUserPerm('${esc(x.id)}', {can_invite:this.checked})" />可拉人
+              <input type="checkbox" style="width:15px;height:15px" ${(isAdm || x.can_invite) ? 'checked' : ''} ${isAdm ? 'disabled' : ''} onchange="updateUserPerm(${jsStr(x.id)}, {can_invite:this.checked})" />可拉人
             </label>
             <label class="row-nowrap muted-sm" style="gap:5px;cursor:pointer">
-              <input type="checkbox" style="width:15px;height:15px" ${(isAdm || x.can_edit_family) ? 'checked' : ''} ${isAdm ? 'disabled' : ''} onchange="updateUserPerm('${esc(x.id)}', {can_edit_family:this.checked})" />可改共享
+              <input type="checkbox" style="width:15px;height:15px" ${(isAdm || x.can_edit_family) ? 'checked' : ''} ${isAdm ? 'disabled' : ''} onchange="updateUserPerm(${jsStr(x.id)}, {can_edit_family:this.checked})" />可改共享
             </label>
           </div>`;
+      const reloginBtn = !x.disabled ? `<button class="sm" onclick="createReloginInvite(${jsStr(x.id)})">重登码</button>` : '';
+      const mergeBtn = state.users.length > 1 ? `<button class="sm" onclick="openMergeDialog(${jsStr(x.id)})">合并</button>` : '';
       const act = isPrim
-        ? '<span class="muted-sm">受保护</span>'
-        : `<button class="sm" onclick="toggleUser('${esc(x.id)}', ${!x.disabled})">${x.disabled ? '启用' : '禁用'}</button>`;
+        ? `<div class="row" style="justify-content:flex-end">${reloginBtn}${mergeBtn}</div>`
+        : `<div class="row" style="justify-content:flex-end">${reloginBtn}${mergeBtn}<button class="sm" onclick="toggleUser(${jsStr(x.id)}, ${!x.disabled})">${x.disabled ? '启用' : '禁用'}</button><button class="sm danger" onclick="deleteUser(${jsStr(x.id)}, ${jsStr(x.display_name)})">删除</button></div>`;
       return `<tr><td><strong>${esc(x.display_name)}</strong>${x.username ? `<div class="muted-sm">${esc(x.username)}</div>` : ''}</td><td>${permCell}</td><td>${x.disabled ? '<span class="badge danger">已禁用</span>' : '<span class="badge ok">正常</span>'}</td><td class="col-r">${act}</td></tr>`;
     }).join('');
 
@@ -1281,35 +1372,90 @@ async function loadMembersTab() {
       <tr>
         <td><strong>${esc(x.device_name)}</strong><div class="muted-sm mono">${esc(x.id)}</div></td>
         <td>${esc(x.user_display_name)}</td>
-        <td class="muted num">${esc(x.last_ip || '—')} · ${esc(x.last_seen_at).slice(0, 16).replace('T', ' ')}</td>
-        <td class="col-r"><button class="sm danger" ${x.revoked_at ? 'disabled' : ''} onclick="revokeDev('${esc(x.id)}')">${x.revoked_at ? '已吊销' : '吊销'}</button></td>
+        <td class="muted num">${esc(x.last_ip || '—')} · ${esc(x.last_seen_at).slice(0, 16).replace('T', ' ')}${x.revoked_at ? ' <span class="badge danger" style="margin-left:4px">已吊销</span>' : ''}</td>
+        <td class="col-r">
+          <div class="row" style="justify-content:flex-end">
+            ${x.revoked_at ? '' : `<button class="sm" onclick="revokeDev(${jsStr(x.id)})">吊销</button>`}
+            <button class="sm danger" onclick="deleteDev(${jsStr(x.id)}, ${jsStr(x.device_name)})">删除</button>
+          </div>
+        </td>
       </tr>`).join('') || '<tr><td colspan="4" class="muted" style="text-align:center;padding:20px">暂无绑定设备</td></tr>';
   } catch (e) { toast(e.message); }
 }
 
 async function createInvite() {
   try {
+    const targetUserId = $('invTarget').value;
     const inv = await api('/admin/api/invites', {
       method: 'POST',
       body: JSON.stringify({
-        display_name_hint: $('invName').value.trim(),
+        display_name_hint: targetUserId ? '' : $('invName').value.trim(),
         role: $('invRole').value,
+        target_user_id: targetUserId,
         ttl_minutes: Number($('invTtl').value || 10)
       })
     });
-    const plain = inv.code.replace(/-/g, '');
-    $('newInviteBox').innerHTML = `
-      <div class="invite-banner">
-        <div>
-          <span class="muted-sm">新邀请码</span>
-          <div class="invite-code">${esc(inv.code)}</div>
-        </div>
-        <div class="row">
-          <span class="muted-sm">免横杠：<code>${esc(plain)}</code></span>
-          <button class="sm pri" onclick="navigator.clipboard.writeText('${esc(plain)}');toast('已复制 8 位邀请码')">复制邀请码</button>
-        </div>
-      </div>`;
+    renderNewInviteBanner(inv);
     $('invName').value = '';
+    loadMembersTab();
+  } catch (e) { toast(e.message); }
+}
+
+async function createReloginInvite(userId) {
+  try {
+    const inv = await api('/admin/api/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        target_user_id: userId,
+        ttl_minutes: Number($('invTtl').value || 10)
+      })
+    });
+    renderNewInviteBanner(inv);
+    $('newInviteBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    toast('已生成换机重登码');
+    loadMembersTab();
+  } catch (e) { toast(e.message); }
+}
+
+function openMergeDialog(sourceId) {
+  const src = state.users.find(u => u.id === sourceId);
+  if (!src) return;
+  const targets = state.users.filter(u => u.id !== sourceId);
+  if (!targets.length) { toast('没有其他可合并的目标成员'); return; }
+  $('mergeSourceId').value = sourceId;
+  $('mergeSourceHint').innerHTML = `源成员：<strong>${esc(src.display_name)}</strong>${src.is_primary_admin ? '（主管理员，仅迁移数据不删除账号）' : ''}`;
+  $('mergeTargetSelect').innerHTML = targets.map(u =>
+    `<option value="${esc(u.id)}">${esc(u.display_name)}${u.is_primary_admin ? '（主管理员）' : ''}${u.disabled ? '（已禁用）' : ''}</option>`
+  ).join('');
+  $('mergeDeleteWrap').classList.toggle('hidden', !!src.is_primary_admin);
+  $('mergeDeleteSource').checked = !src.is_primary_admin;
+  $('mergeDialogMask').classList.remove('hidden');
+}
+
+function closeMergeDialog() { $('mergeDialogMask').classList.add('hidden'); }
+
+async function confirmMergeUser() {
+  const srcId = $('mergeSourceId').value;
+  const dstId = $('mergeTargetSelect').value;
+  const src = state.users.find(u => u.id === srcId);
+  const delSrc = !!(src && !src.is_primary_admin && $('mergeDeleteSource').checked);
+  if (!srcId || !dstId) return;
+  try {
+    const r = await api('/admin/api/users/' + encodeURIComponent(srcId) + '/merge', {
+      method: 'POST',
+      body: JSON.stringify({ target_user_id: dstId, delete_source: delSrc })
+    });
+    closeMergeDialog();
+    toast(`已迁移 ${r.conversations} 个会话、${r.favorites} 条公交收藏${r.source_deleted ? '，并删除原成员' : ''}`);
+    loadMembersTab();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteUser(id, name) {
+  if (!confirm(`确定彻底删除成员「${name}」吗？\n\n此操作将永久清除该成员的全部对话记录、个人画像、公交收藏与绑定设备且不可恢复。\n若想保留记录，请先使用「合并」迁移或点「禁用」。`)) return;
+  try {
+    await api('/admin/api/users/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast(`已彻底删除成员「${name}」`);
     loadMembersTab();
   } catch (e) { toast(e.message); }
 }
@@ -1337,6 +1483,14 @@ async function revokeDev(id) {
   await api('/admin/api/devices/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
   toast('设备已吊销');
   loadMembersTab();
+}
+async function deleteDev(id, name) {
+  if (!confirm(`确定删除设备「${name}」吗？若该设备仍在登录状态将立即失效。`)) return;
+  try {
+    await api('/admin/api/devices/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('设备已删除');
+    loadMembersTab();
+  } catch (e) { toast(e.message); }
 }
 
 // --- 7. Shared Memories & Trips ---
@@ -1606,7 +1760,7 @@ async function loadUpdateTab(force = false) {
     const appLine = r.app_asset ? `${esc(r.app_asset.name)} (${appTagNote}${(r.app_asset.size / 1048576).toFixed(2)} MB)` : '本版无 Android APK 更新';
     box.innerHTML = `
       <div class="between">
-        <div class="row"><strong style="font-size:17px" class="num">${esc(r.latest_tag)}</strong>${r.server_has_update ? '<span class="badge ok">有可用更新</span>' : '<span class="badge accent">已是最新</span>'}</div>
+        <div class="row"><strong style="font-size:17px" class="num">${esc(r.latest_tag)}</strong>${r.server_has_update ? '<span class="badge ok">有可用更新</span>' : (r.server_ahead_of_remote ? '<span class="badge warn">本地版本高于远端发布</span>' : '<span class="badge accent">已是最新</span>')}</div>
         <a href="${esc(r.release_url)}" target="_blank" rel="noopener noreferrer" class="muted-sm">GitHub Release ↗</a>
       </div>
       <div class="muted-sm num" style="margin-top:6px">发布于 ${esc(r.published_at || '').slice(0, 19).replace('T', ' ')}${r.etag_hit ? ' · 304 缓存命中' : ''}</div>
@@ -1684,7 +1838,7 @@ $('logoutBtn').addEventListener('click', doLogout);
 $('addModelInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addModelFromInput(); } });
 $('recKeyword').addEventListener('keydown', e => { if (e.key === 'Enter') loadConversations(); });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeLightbox(); closeProxyDialog(); closeProviderDrawer(); }
+  if (e.key === 'Escape') { closeLightbox(); closeProxyDialog(); closeMergeDialog(); closeProviderDrawer(); }
 });
 
 (async function init() {

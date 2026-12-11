@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var generatedImgIDPattern = regexp.MustCompile(`img_[0-9a-f]{24}\.(?:png|jpg|webp)`)
 
 var ErrNotFound = errors.New("not found")
 
@@ -55,11 +58,22 @@ type InviteCode struct {
 	FamilyID        string     `json:"family_id"`
 	DisplayNameHint string     `json:"display_name_hint"`
 	Role            string     `json:"role"`
+	TargetUserID    string     `json:"target_user_id,omitempty"`
+	TargetUserName  string     `json:"target_user_name,omitempty"`
 	CreatedBy       string     `json:"created_by"`
 	ExpiresAt       time.Time  `json:"expires_at"`
 	UsedBy          string     `json:"used_by,omitempty"`
 	UsedAt          *time.Time `json:"used_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
+}
+
+type MergeUserResult struct {
+	Conversations int64 `json:"conversations"`
+	Messages      int64 `json:"messages"`
+	UsageLogs     int64 `json:"usage_logs"`
+	Favorites     int64 `json:"favorites"`
+	ProfileMerged bool  `json:"profile_merged"`
+	SourceDeleted bool  `json:"source_deleted"`
 }
 
 type Conversation struct {
@@ -605,6 +619,237 @@ func (s *Store) RevokeDeviceInFamily(ctx context.Context, familyID, deviceID str
 	return nil
 }
 
+func (s *Store) DeleteDeviceInFamily(ctx context.Context, familyID, deviceID string) error {
+	res, err := s.SQL.ExecContext(ctx,
+		`DELETE FROM devices WHERE id = ? AND family_id = ?`,
+		deviceID, familyID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteUserInFamily(ctx context.Context, familyID, userID string) error {
+	tx, err := s.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.ExecContext(ctx, `DELETE FROM invite_codes WHERE family_id = ? AND target_user_id = ? AND used_by IS NULL`, familyID, userID)
+	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND family_id = ?`, userID, familyID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// ListGeneratedImageIDsByConversation extracts generated image IDs referenced by messages in a conversation.
+func (s *Store) ListGeneratedImageIDsByConversation(ctx context.Context, convID, familyID string) ([]string, error) {
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT media_meta_json FROM messages WHERE conversation_id = ? AND family_id = ? AND media_meta_json LIKE '%img_%'`,
+		convID, familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanGeneratedImageIDs(rows)
+}
+
+// ListGeneratedImageIDsByUser extracts generated image IDs referenced by messages owned by a member (or inside their conversations).
+func (s *Store) ListGeneratedImageIDsByUser(ctx context.Context, familyID, userID string) ([]string, error) {
+	rows, err := s.SQL.QueryContext(ctx, `
+		SELECT media_meta_json FROM messages
+		WHERE family_id = ? AND media_meta_json LIKE '%img_%'
+		  AND (user_id = ? OR conversation_id IN (SELECT id FROM conversations WHERE user_id = ? AND family_id = ?))`,
+		familyID, userID, userID, familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanGeneratedImageIDs(rows)
+}
+
+// FilterUnreferencedGeneratedImageIDs returns the subset of candidates no longer referenced by any remaining message in familyID.
+func (s *Store) FilterUnreferencedGeneratedImageIDs(ctx context.Context, familyID string, candidates []string) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	rows, err := s.SQL.QueryContext(ctx,
+		`SELECT media_meta_json FROM messages WHERE family_id = ? AND media_meta_json LIKE '%img_%'`,
+		familyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stillUsedList, err := scanGeneratedImageIDs(rows)
+	if err != nil {
+		return nil, err
+	}
+	stillUsed := make(map[string]struct{}, len(stillUsedList))
+	for _, id := range stillUsedList {
+		stillUsed[id] = struct{}{}
+	}
+	orphans := make([]string, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
+	for _, id := range candidates {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, ok := stillUsed[id]; !ok {
+			orphans = append(orphans, id)
+		}
+	}
+	return orphans, nil
+}
+
+func scanGeneratedImageIDs(rows *sql.Rows) ([]string, error) {
+	seen := map[string]struct{}{}
+	out := make([]string, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		for _, m := range generatedImgIDPattern.FindAllString(raw, -1) {
+			if _, ok := seen[m]; !ok {
+				seen[m] = struct{}{}
+				out = append(out, m)
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// MergeUserData atomically transfers conversations, messages, usage logs, transit favorites and habit profile
+// from sourceUserID to targetUserID within the same family, optionally deleting the source account afterwards.
+func (s *Store) MergeUserData(ctx context.Context, familyID, sourceUserID, targetUserID string, deleteSource bool) (*MergeUserResult, error) {
+	sourceUserID = strings.TrimSpace(sourceUserID)
+	targetUserID = strings.TrimSpace(targetUserID)
+	if sourceUserID == "" || targetUserID == "" || sourceUserID == targetUserID {
+		return nil, errors.New("源成员与目标成员必须为两个不同的成员")
+	}
+	tx, err := s.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var srcCnt, dstCnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE id = ? AND family_id = ?`, sourceUserID, familyID).Scan(&srcCnt); err != nil || srcCnt == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE id = ? AND family_id = ?`, targetUserID, familyID).Scan(&dstCnt); err != nil || dstCnt == 0 {
+		return nil, ErrNotFound
+	}
+
+	out := &MergeUserResult{}
+	if res, err := tx.ExecContext(ctx, `UPDATE conversations SET user_id = ? WHERE user_id = ? AND family_id = ?`, targetUserID, sourceUserID, familyID); err != nil {
+		return nil, err
+	} else {
+		out.Conversations, _ = res.RowsAffected()
+	}
+	if res, err := tx.ExecContext(ctx, `UPDATE messages SET user_id = ? WHERE user_id = ? AND family_id = ?`, targetUserID, sourceUserID, familyID); err != nil {
+		return nil, err
+	} else {
+		out.Messages, _ = res.RowsAffected()
+	}
+	if res, err := tx.ExecContext(ctx, `UPDATE usage_logs SET user_id = ? WHERE user_id = ? AND family_id = ?`, targetUserID, sourceUserID, familyID); err != nil {
+		return nil, err
+	} else {
+		out.UsageLogs, _ = res.RowsAffected()
+	}
+	// Deduplicate transit_favorites that already exist on targetUserID before reassigning.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM transit_favorites
+		WHERE user_id = ? AND family_id = ?
+		  AND EXISTS (
+		    SELECT 1 FROM transit_favorites dst
+		    WHERE dst.user_id = ? AND dst.family_id = ?
+		      AND dst.kind = transit_favorites.kind
+		      AND dst.provider = transit_favorites.provider
+		      AND dst.city = transit_favorites.city
+		      AND dst.stop_id = transit_favorites.stop_id
+		      AND dst.route = transit_favorites.route
+		      AND dst.direction = transit_favorites.direction
+		      AND dst.service_type = transit_favorites.service_type
+		  )`,
+		sourceUserID, familyID, targetUserID, familyID,
+	); err != nil {
+		return nil, err
+	}
+	if res, err := tx.ExecContext(ctx, `UPDATE transit_favorites SET user_id = ? WHERE user_id = ? AND family_id = ?`, targetUserID, sourceUserID, familyID); err != nil {
+		return nil, err
+	} else {
+		out.Favorites, _ = res.RowsAffected()
+	}
+
+	// Merge member_profiles cleanly if source has one
+	var srcSummary, srcHabits, srcPrefs, srcTopics, srcNotes string
+	var srcMsgCnt int
+	var srcLastSum sql.NullTime
+	err = tx.QueryRowContext(ctx,
+		`SELECT summary, habits_json, preferences_json, recent_topics_json, manual_notes, message_count_at_summary, last_summarized_at FROM member_profiles WHERE user_id = ? AND family_id = ?`,
+		sourceUserID, familyID,
+	).Scan(&srcSummary, &srcHabits, &srcPrefs, &srcTopics, &srcNotes, &srcMsgCnt, &srcLastSum)
+	if err == nil {
+		var dstSummary, dstNotes string
+		dstErr := tx.QueryRowContext(ctx, `SELECT summary, manual_notes FROM member_profiles WHERE user_id = ? AND family_id = ?`, targetUserID, familyID).Scan(&dstSummary, &dstNotes)
+		if errors.Is(dstErr, sql.ErrNoRows) {
+			if _, err := tx.ExecContext(ctx, `UPDATE member_profiles SET user_id = ? WHERE user_id = ? AND family_id = ?`, targetUserID, sourceUserID, familyID); err != nil {
+				return nil, err
+			}
+			out.ProfileMerged = true
+		} else if dstErr == nil {
+			mergedNotes := strings.TrimSpace(dstNotes)
+			if sn := strings.TrimSpace(srcNotes); sn != "" && !strings.Contains(mergedNotes, sn) {
+				if mergedNotes != "" {
+					mergedNotes += "\n" + sn
+				} else {
+					mergedNotes = sn
+				}
+			}
+			if strings.TrimSpace(dstSummary) == "" && strings.TrimSpace(srcSummary) != "" {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE member_profiles SET summary = ?, habits_json = ?, preferences_json = ?, recent_topics_json = ?, manual_notes = ?, message_count_at_summary = ?, last_summarized_at = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND family_id = ?`,
+					srcSummary, srcHabits, srcPrefs, srcTopics, mergedNotes, srcMsgCnt, srcLastSum, targetUserID, familyID,
+				); err != nil {
+					return nil, err
+				}
+			} else if mergedNotes != strings.TrimSpace(dstNotes) {
+				if _, err := tx.ExecContext(ctx, `UPDATE member_profiles SET manual_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND family_id = ?`, mergedNotes, targetUserID, familyID); err != nil {
+					return nil, err
+				}
+			}
+			_, _ = tx.ExecContext(ctx, `DELETE FROM member_profiles WHERE user_id = ? AND family_id = ?`, sourceUserID, familyID)
+			out.ProfileMerged = true
+		}
+	}
+
+	if deleteSource {
+		_, _ = tx.ExecContext(ctx, `DELETE FROM invite_codes WHERE family_id = ? AND target_user_id = ? AND used_by IS NULL`, familyID, sourceUserID)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND family_id = ?`, sourceUserID, familyID); err != nil {
+			return nil, err
+		}
+		out.SourceDeleted = true
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *Store) UpdateUserDisplayName(ctx context.Context, userID, displayName string) error {
 	name := strings.TrimSpace(displayName)
 	if name == "" {
@@ -624,21 +869,44 @@ func (s *Store) UpdateAdminTOTP(ctx context.Context, userID, secret string, enab
 }
 
 func (s *Store) CreateInviteCode(ctx context.Context, familyID, displayNameHint, role, createdBy string, ttl time.Duration) (*InviteCode, error) {
+	return s.CreateInviteCodeForUser(ctx, familyID, displayNameHint, role, createdBy, "", ttl)
+}
+
+func (s *Store) CreateInviteCodeForUser(ctx context.Context, familyID, displayNameHint, role, createdBy, targetUserID string, ttl time.Duration) (*InviteCode, error) {
+	targetUserID = strings.TrimSpace(targetUserID)
+	targetUserName := ""
+	hint := strings.TrimSpace(displayNameHint)
+	if targetUserID != "" {
+		u, err := s.GetUserByID(ctx, targetUserID)
+		if err != nil || u.FamilyID != familyID {
+			return nil, errors.New("目标家庭成员不存在")
+		}
+		if u.Disabled {
+			return nil, errors.New("该成员已被禁用，请先启用后再签发换机重登码")
+		}
+		role = u.Role
+		targetUserName = u.DisplayName
+		if hint == "" {
+			hint = u.DisplayName
+		}
+	}
 	if role != "admin" {
 		role = "member"
 	}
 	inv := &InviteCode{
 		Code:            NewInviteToken(),
 		FamilyID:        familyID,
-		DisplayNameHint: strings.TrimSpace(displayNameHint),
+		DisplayNameHint: hint,
 		Role:            role,
+		TargetUserID:    targetUserID,
+		TargetUserName:  targetUserName,
 		CreatedBy:       createdBy,
 		ExpiresAt:       time.Now().UTC().Add(ttl),
 		CreatedAt:       time.Now().UTC(),
 	}
 	_, err := s.SQL.ExecContext(ctx,
-		`INSERT INTO invite_codes (code, family_id, display_name_hint, role, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		inv.Code, inv.FamilyID, inv.DisplayNameHint, inv.Role, inv.CreatedBy, inv.ExpiresAt, inv.CreatedAt,
+		`INSERT INTO invite_codes (code, family_id, display_name_hint, role, target_user_id, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		inv.Code, inv.FamilyID, inv.DisplayNameHint, inv.Role, inv.TargetUserID, inv.CreatedBy, inv.ExpiresAt, inv.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -648,7 +916,12 @@ func (s *Store) CreateInviteCode(ctx context.Context, familyID, displayNameHint,
 
 func (s *Store) ListInviteCodes(ctx context.Context, familyID string) ([]InviteCode, error) {
 	rows, err := s.SQL.QueryContext(ctx,
-		`SELECT code, family_id, display_name_hint, role, created_by, expires_at, used_by, used_at, created_at FROM invite_codes WHERE family_id = ? ORDER BY created_at DESC LIMIT 30`,
+		`SELECT ic.code, ic.family_id, ic.display_name_hint, ic.role, COALESCE(ic.target_user_id, ''), COALESCE(tu.display_name, ''),
+		        ic.created_by, ic.expires_at, ic.used_by, ic.used_at, ic.created_at
+		 FROM invite_codes ic
+		 LEFT JOIN users tu ON tu.id = ic.target_user_id
+		 WHERE ic.family_id = ?
+		 ORDER BY ic.created_at DESC LIMIT 30`,
 		familyID,
 	)
 	if err != nil {
@@ -660,7 +933,7 @@ func (s *Store) ListInviteCodes(ctx context.Context, familyID string) ([]InviteC
 		var inv InviteCode
 		var usedBy sql.NullString
 		var usedAt sql.NullTime
-		if err := rows.Scan(&inv.Code, &inv.FamilyID, &inv.DisplayNameHint, &inv.Role, &inv.CreatedBy, &inv.ExpiresAt, &usedBy, &usedAt, &inv.CreatedAt); err != nil {
+		if err := rows.Scan(&inv.Code, &inv.FamilyID, &inv.DisplayNameHint, &inv.Role, &inv.TargetUserID, &inv.TargetUserName, &inv.CreatedBy, &inv.ExpiresAt, &usedBy, &usedAt, &inv.CreatedAt); err != nil {
 			return nil, err
 		}
 		inv.UsedBy = usedBy.String
@@ -673,7 +946,8 @@ func (s *Store) ListInviteCodes(ctx context.Context, familyID string) ([]InviteC
 	return out, rows.Err()
 }
 
-// RedeemInvite atomically validates a one-time invite code, creates a new family user, and binds the device.
+// RedeemInvite atomically validates a one-time invite code, either binding to an existing member (when target_user_id is set)
+// or creating a new family user, and attaches the new device.
 func (s *Store) RedeemInvite(ctx context.Context, code, displayName, deviceName, deviceFingerprint, refreshHash, ip string) (*User, *Device, error) {
 	tx, err := s.SQL.BeginTx(ctx, nil)
 	if err != nil {
@@ -685,9 +959,9 @@ func (s *Store) RedeemInvite(ctx context.Context, code, displayName, deviceName,
 	var usedBy sql.NullString
 	cleanCode := strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\t", "", "\n", "").Replace(code))
 	err = tx.QueryRowContext(ctx,
-		`SELECT code, family_id, display_name_hint, role, expires_at, used_by FROM invite_codes WHERE REPLACE(UPPER(code), '-', '') = ?`,
+		`SELECT code, family_id, display_name_hint, role, COALESCE(target_user_id, ''), expires_at, used_by FROM invite_codes WHERE REPLACE(UPPER(code), '-', '') = ?`,
 		cleanCode,
-	).Scan(&inv.Code, &inv.FamilyID, &inv.DisplayNameHint, &inv.Role, &inv.ExpiresAt, &usedBy)
+	).Scan(&inv.Code, &inv.FamilyID, &inv.DisplayNameHint, &inv.Role, &inv.TargetUserID, &inv.ExpiresAt, &usedBy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, errors.New("invalid invite code")
 	}
@@ -701,34 +975,58 @@ func (s *Store) RedeemInvite(ctx context.Context, code, displayName, deviceName,
 		return nil, nil, errors.New("invite code expired")
 	}
 
-	name := strings.TrimSpace(displayName)
-	if name == "" {
-		name = inv.DisplayNameHint
-	}
-	if name == "" {
-		name = "Family Member"
-	}
-
 	now := time.Now().UTC()
-	isAdmin := inv.Role == "admin"
-	canInvInt := 0
-	if isAdmin {
-		canInvInt = 1
-	}
-	u := &User{
-		ID:            NewID("usr"),
-		FamilyID:      inv.FamilyID,
-		DisplayName:   name,
-		Role:          inv.Role,
-		CanInvite:     isAdmin,
-		CanEditFamily: true,
-		CreatedAt:     now,
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users (id, family_id, display_name, role, can_invite, can_edit_family, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)`,
-		u.ID, u.FamilyID, u.DisplayName, u.Role, canInvInt, u.CreatedAt,
-	); err != nil {
-		return nil, nil, err
+	var u *User
+	if strings.TrimSpace(inv.TargetUserID) != "" {
+		var existing User
+		var uname sql.NullString
+		var dis, canInv, canEdit int
+		err = tx.QueryRowContext(ctx,
+			`SELECT id, family_id, username, display_name, role, disabled, can_invite, can_edit_family, created_at FROM users WHERE id = ? AND family_id = ?`,
+			inv.TargetUserID, inv.FamilyID,
+		).Scan(&existing.ID, &existing.FamilyID, &uname, &existing.DisplayName, &existing.Role, &dis, &canInv, &canEdit, &existing.CreatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, errors.New("该重登码关联的原成员已不存在")
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if dis == 1 {
+			return nil, nil, errors.New("该成员账号已被禁用，请联系管理员启用后再登录")
+		}
+		existing.Username = uname.String
+		existing.IsPrimaryAdmin = strings.TrimSpace(uname.String) != ""
+		existing.CanInvite = canInv == 1 || existing.Role == "admin"
+		existing.CanEditFamily = canEdit == 1 || existing.Role == "admin"
+		u = &existing
+	} else {
+		name := strings.TrimSpace(displayName)
+		if name == "" {
+			name = inv.DisplayNameHint
+		}
+		if name == "" {
+			name = "Family Member"
+		}
+		isAdmin := inv.Role == "admin"
+		canInvInt := 0
+		if isAdmin {
+			canInvInt = 1
+		}
+		u = &User{
+			ID:            NewID("usr"),
+			FamilyID:      inv.FamilyID,
+			DisplayName:   name,
+			Role:          inv.Role,
+			CanInvite:     isAdmin,
+			CanEditFamily: true,
+			CreatedAt:     now,
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO users (id, family_id, display_name, role, can_invite, can_edit_family, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)`,
+			u.ID, u.FamilyID, u.DisplayName, u.Role, canInvInt, u.CreatedAt,
+		); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	if strings.TrimSpace(deviceName) == "" {

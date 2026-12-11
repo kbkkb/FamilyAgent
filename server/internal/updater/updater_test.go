@@ -400,4 +400,14 @@ func TestServerOnlyReleaseFallsBackToPreviousAppAPK(t *testing.T) {
 	if fb.AppAsset != nil {
 		t.Fatalf("expected nil AppAsset when server-only checksums.txt omits APK, got %+v", fb.AppAsset)
 	}
+
+	// Verify ServerAheadOfRemote when local build version exceeds latest remote tag
+	version.Version = "v0.9.0"
+	ahead, err := mgr.CheckLatest(context.Background(), true)
+	if err != nil {
+		t.Fatalf("CheckLatest ahead check failed: %v", err)
+	}
+	if ahead.ServerHasUpdate || !ahead.ServerAheadOfRemote {
+		t.Fatalf("expected ServerHasUpdate=false & ServerAheadOfRemote=true for v0.9.0 vs v0.3.3, got %+v", ahead)
+	}
 }

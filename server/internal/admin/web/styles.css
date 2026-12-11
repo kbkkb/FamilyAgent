@@ -157,6 +157,7 @@ input,select,textarea{
   transition:border-color .16s ease,box-shadow .16s ease,background .16s ease;
 }
 input,select{height:36px}
+select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 input.sm,select.sm{height:30px;padding:4px 8px;font-size:12px;border-radius:8px}
 textarea{min-height:112px;resize:vertical;line-height:1.58;padding:10px 12px;border-radius:12px}
 input:focus,select:focus,textarea:focus{

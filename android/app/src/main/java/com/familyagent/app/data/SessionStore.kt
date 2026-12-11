@@ -126,7 +126,20 @@ class SessionStore(private val context: Context) {
     }
 
     fun clearSession() {
-        prefs.edit().clear().apply()
+        // Only clear authentication credentials & member identity; preserve last server_url,
+        // Care Mode / font / voice preferences, and region_mode for effortless re-login.
+        prefs.edit()
+            .remove("enc_access_token")
+            .remove("enc_refresh_token")
+            .remove("device_id")
+            .remove("user_id")
+            .remove("display_name")
+            .remove("role")
+            .remove("can_invite")
+            .remove("can_edit_family")
+            .remove("enc_p12_b64")
+            .remove("enc_p12_pass")
+            .apply()
     }
 
     fun getRegionMode(): String = prefs.getString("region_mode", "AUTO") ?: "AUTO"

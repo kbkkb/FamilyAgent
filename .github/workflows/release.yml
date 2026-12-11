@@ -27,6 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve version tag
         id: ver
@@ -47,21 +48,68 @@ jobs:
 
       - name: Detect Android changes
         id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           FORCE="${{ github.event.inputs.force_android }}"
+          TAG_OBJ_MSG="$(git cat-file -p "refs/tags/$TAG" 2>/dev/null || true)"
           TAG_MSG="$(git tag -l --format='%(contents)' "$TAG" 2>/dev/null || true)"
           COMMIT_MSG="$(git log -1 --pretty=%B "$GITHUB_SHA" 2>/dev/null || true)"
-          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+
+          # Prefer the most recent published GitHub Release that actually attached familyagent-android-release.apk
+          # so a failed/server-only prior tag never causes Android changes to be falsely skipped.
+          PY_RC=0
+          PREV_TAG="$(python3 - "$TAG" <<'PY'
+          import json, os, subprocess, sys, urllib.request
+
+          current_tag = sys.argv[1]
+          repo = os.environ.get("GH_REPO", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if not repo:
+              sys.exit(0)
+          url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
+          req = urllib.request.Request(url, headers={
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "FamilyAgent-Release-CI",
+              **({"Authorization": f"Bearer {token}"} if token else {}),
+          })
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"::warning::Failed to query GitHub releases for APK baseline: {exc}", file=sys.stderr)
+              sys.exit(2)
+
+          for rel in releases:
+              if rel.get("draft"):
+                  continue
+              t = (rel.get("tag_name") or "").strip()
+              if not t or t == current_tag:
+                  continue
+              assets = rel.get("assets") or []
+              if any((a.get("name") or "") == "familyagent-android-release.apk" for a in assets):
+                  chk = subprocess.run(["git", "rev-parse", "--verify", f"refs/tags/{t}^{{commit}}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  if chk.returncode == 0:
+                      print(t)
+                      sys.exit(0)
+          sys.exit(0)
+          PY
+          )" || PY_RC=$?
+          if [ "$PY_RC" -eq 2 ]; then
+            # Fallback only when GitHub API itself was unreachable
+            PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          fi
 
           BUILD_ANDROID="false"
           REASON="android/ unchanged since ${PREV_TAG}"
-          if [ "$FORCE" = "true" ] || echo "$TAG_MSG $COMMIT_MSG" | grep -q '\[build-android\]'; then
+          if [ "$FORCE" = "true" ] || printf '%s\n%s\n%s\n' "$TAG_OBJ_MSG" "$TAG_MSG" "$COMMIT_MSG" | grep -q '\[build-android\]'; then
             BUILD_ANDROID="true"
             REASON="forced via workflow_dispatch or [build-android] marker"
           elif [ -z "$PREV_TAG" ]; then
             BUILD_ANDROID="true"
-            REASON="initial release tag"
+            REASON="no prior release with APK found"
           else
             CHANGED="$(git diff --name-only "$PREV_TAG" "$GITHUB_SHA" -- android/ || true)"
             if [ -n "$CHANGED" ]; then
@@ -91,7 +139,7 @@ jobs:
 
       - name: Run Go server tests
         working-directory: server
-        run: go test -count=1 ./internal/updater ./internal/db ./internal/gemini ./internal/admin ./internal/api
+        run: go test -count=1 ./internal/updater ./internal/backup ./internal/db ./internal/gemini ./internal/admin ./internal/api
 
       - name: Cross-compile FamilyAgent Server binaries
         working-directory: server
@@ -106,7 +154,7 @@ jobs:
 
       - name: Setup JDK 17 for Android
         if: steps.changes.outputs.build_android == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'

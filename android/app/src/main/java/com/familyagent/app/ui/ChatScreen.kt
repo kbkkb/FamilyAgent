@@ -3,12 +3,16 @@ package com.familyagent.app.ui
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -58,6 +62,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DirectionsBus
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Groups
@@ -140,8 +145,10 @@ import com.familyagent.app.ui.theme.liquidFillBrush
 import com.familyagent.app.ui.theme.liquidRimBrush
 import com.familyagent.app.ui.theme.liquidSapphireBrush
 import com.familyagent.app.ui.theme.liquidTextFieldColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -1023,8 +1030,94 @@ fun ChatScreen(
                 ) {
                     Icon(Icons.Default.Close, contentDescription = "关闭预览", modifier = Modifier.size(22.dp))
                 }
+                if (bmp != null) {
+                    var savingToGallery by remember(imgPath) { mutableStateOf(false) }
+                    Button(
+                        onClick = {
+                            if (savingToGallery) return@Button
+                            savingToGallery = true
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    saveImageToGallery(context, imgPath)
+                                }
+                                savingToGallery = false
+                                Toast.makeText(
+                                    context,
+                                    result.fold(
+                                        onSuccess = { "已保存到相册（$it）" },
+                                        onFailure = { "保存失败：${it.message ?: "请检查存储权限"}" }
+                                    ),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        enabled = !savingToGallery,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.22f),
+                            contentColor = Color.White
+                        ),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 26.dp)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (savingToGallery) "保存中…" else "保存到相册",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
         }
+    }
+}
+
+private fun saveImageToGallery(context: Context, imagePath: String): Result<String> = runCatching {
+    val src = File(imagePath)
+    if (!src.exists() || src.length() == 0L) error("原图文件不存在")
+    val ext = src.extension.lowercase().ifBlank { "png" }
+    val mimeType = when (ext) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        else -> "image/png"
+    }
+    val fileName = "FamilyAgent_${System.currentTimeMillis()}.$ext"
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FamilyAgent")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("无法写入系统相册")
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                src.inputStream().use { inp -> inp.copyTo(out) }
+            } ?: error("无法打开输出流")
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        "Pictures/FamilyAgent"
+    } else {
+        @Suppress("DEPRECATION")
+        val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "FamilyAgent")
+        val targetDir = if (pubDir.exists() || pubDir.mkdirs()) pubDir else {
+            File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "FamilyAgent").apply { mkdirs() }
+        }
+        val dest = File(targetDir, fileName)
+        src.copyTo(dest, overwrite = true)
+        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mimeType), null)
+        targetDir.name
     }
 }
 

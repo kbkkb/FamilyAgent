@@ -127,8 +127,10 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.auth.RequireAppAdmin)
 				r.Get("/family/members", s.handleAppListMembers)
 				r.Patch("/family/members/{id}", s.handleAppUpdateMemberPermissions)
+				r.Delete("/family/members/{id}", s.handleAppDeleteMember)
 				r.Get("/family/devices", s.handleAppListDevices)
 				r.Post("/family/devices/{id}/revoke", s.handleAppRevokeDevice)
+				r.Delete("/family/devices/{id}", s.handleAppDeleteDevice)
 			})
 
 			// Dedicated Bus Dashboard (HK KMB/Citybus live ETA + Mainland Amap/OSM/Custom pluggable engine)

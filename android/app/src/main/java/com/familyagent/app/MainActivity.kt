@@ -36,13 +36,21 @@ private data class IncomingSharePayload(
     val ts: Long = System.currentTimeMillis()
 )
 
+private data class IncomingPairPayload(
+    val serverUrl: String,
+    val inviteCode: String,
+    val displayName: String,
+    val ts: Long = System.currentTimeMillis()
+)
+
 class MainActivity : ComponentActivity() {
     private var pendingShare by mutableStateOf<IncomingSharePayload?>(null)
+    private var pendingPair by mutableStateOf<IncomingPairPayload?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        captureShareIntent(intent)
+        captureIncomingIntent(intent)
 
         setContent {
             FamilyAgentTheme {
@@ -53,6 +61,8 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(state.session.isPaired) {
                     if (state.session.isPaired) {
                         TripReminderWorker.schedule(applicationContext)
+                    } else {
+                        page = AppPage.CHAT
                     }
                 }
 
@@ -66,14 +76,20 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (!state.session.isPaired) {
+                    val pairLink = pendingPair
                     PairingScreen(
                         isBusy = state.isPairingBusy,
                         errorText = state.pairingError,
+                        prefillServerUrl = pairLink?.serverUrl?.ifBlank { state.session.serverUrl } ?: state.session.serverUrl,
+                        prefillInviteCode = pairLink?.inviteCode.orEmpty(),
+                        prefillDisplayName = pairLink?.displayName.orEmpty(),
+                        prefillSeq = pairLink?.ts ?: 0L,
                         onConnect = { url, code, name, p12, pass ->
                             vm.pairWithServer(url, code, name, p12, pass)
                         }
                     )
                 } else {
+                    LaunchedEffect(Unit) { pendingPair = null }
                     when (page) {
                         AppPage.CHAT -> ChatScreen(
                             vm = vm,
@@ -117,11 +133,24 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        captureShareIntent(intent)
+        captureIncomingIntent(intent)
     }
 
-    private fun captureShareIntent(intent: Intent?) {
-        if (intent == null || intent.action != Intent.ACTION_SEND) return
+    private fun captureIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            if (data != null && data.scheme.equals("familyagent", ignoreCase = true) && data.host.equals("pair", ignoreCase = true)) {
+                val srv = data.getQueryParameter("server").orEmpty().trim()
+                val code = data.getQueryParameter("code").orEmpty().filter { it.isLetterOrDigit() }.uppercase().take(8)
+                val name = data.getQueryParameter("name").orEmpty().trim()
+                if (srv.isNotBlank() || code.isNotBlank()) {
+                    pendingPair = IncomingPairPayload(serverUrl = srv, inviteCode = code, displayName = name)
+                }
+                return
+            }
+        }
+        if (intent.action != Intent.ACTION_SEND) return
         val mime = intent.type
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
             ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()

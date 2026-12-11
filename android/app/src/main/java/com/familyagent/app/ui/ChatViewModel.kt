@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.familyagent.app.BuildConfig
 import com.familyagent.app.data.ApiClient
 import com.familyagent.app.data.AppUpdateInfo
+import com.familyagent.app.data.AuthInvalidException
 import com.familyagent.app.data.AuthSession
 import com.familyagent.app.data.ChatMessageItem
 import com.familyagent.app.data.ConversationItem
@@ -314,10 +315,25 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun handleAuthInvalid(reason: String) {
+        stopSpeaking()
+        streamJob?.cancel()
+        localCache.clearAll()
+        store.clearSession()
+        didInitialUpdateCheck = false
+        _state.value = UiState(
+            session = store.load(),
+            prefs = store.loadPrefs(),
+            regionMode = store.getRegionMode(),
+            pairingError = reason
+        )
+    }
+
     fun logout() {
         stopSpeaking()
         streamJob?.cancel()
         localCache.clearAll()
+        didInitialUpdateCheck = false
         viewModelScope.launch {
             api.logout()
             _state.value = UiState(
@@ -330,6 +346,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshAll() {
         viewModelScope.launch {
+            var authFailed = false
             runCatching { api.getMe() }
                 .onSuccess { me ->
                     val b = me.optJSONObject("budget")
@@ -357,6 +374,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                 }
+                .onFailure { e ->
+                    if (e is AuthInvalidException) {
+                        authFailed = true
+                        handleAuthInvalid(e.message ?: "设备已被移除或登录已失效，请重新绑定")
+                    }
+                }
+            if (authFailed) return@launch
             refreshConversations()
             if (!didInitialUpdateCheck) {
                 didInitialUpdateCheck = true
@@ -932,6 +956,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     attachments = attachments,
                     onEvent = { ev -> handleEvent(ev) }
                 )
+            } catch (e: AuthInvalidException) {
+                if (voiceCallMode) onVoiceTurnDone?.invoke("")
+                handleAuthInvalid(e.message ?: "设备已被移除或登录已失效，请重新绑定")
             } catch (e: Exception) {
                 _state.update { it.copy(isStreaming = false, statusBanner = null, errorToast = e.message) }
                 refreshConversations()
@@ -950,7 +977,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val mems = api.listMemories()
                 val trips = api.listTrips()
                 _state.update { it.copy(memories = mems, trips = trips) }
-            }.onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+            }.onFailure { e ->
+                if (e is AuthInvalidException) {
+                    handleAuthInvalid(e.message ?: "设备已被移除或登录已失效，请重新绑定")
+                } else {
+                    _state.update { it.copy(errorToast = e.message) }
+                }
+            }
         }
     }
 
@@ -1013,16 +1046,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun createFamilyInvite(displayNameHint: String, role: String, ttlMinutes: Int) {
+    fun createFamilyInvite(
+        displayNameHint: String,
+        role: String,
+        ttlMinutes: Int,
+        targetUserId: String = ""
+    ) {
         viewModelScope.launch {
             _state.update { it.copy(isMemberAdminBusy = true) }
-            runCatching { api.createFamilyInvite(displayNameHint, role, ttlMinutes) }
+            runCatching { api.createFamilyInvite(displayNameHint, role, ttlMinutes, targetUserId) }
                 .onSuccess { inv ->
+                    val label = if (inv.targetUserId.isNotBlank()) "换机重登码" else "邀请码"
                     _state.update {
                         it.copy(
                             isMemberAdminBusy = false,
                             latestInvite = inv,
-                            errorToast = "已生成邀请码 ${inv.code}"
+                            errorToast = "已生成$label ${inv.code}"
                         )
                     }
                     loadMemberAdminData()
@@ -1071,6 +1110,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { api.revokeFamilyDevice(deviceId) }
                 .onSuccess {
                     _state.update { it.copy(errorToast = "设备已秒级踢出") }
+                    loadMemberAdminData()
+                }
+                .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+        }
+    }
+
+    fun deleteFamilyMember(userId: String) {
+        viewModelScope.launch {
+            runCatching { api.deleteFamilyMember(userId) }
+                .onSuccess {
+                    _state.update { it.copy(errorToast = "已彻底删除该成员") }
+                    loadMemberAdminData()
+                }
+                .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }
+        }
+    }
+
+    fun deleteFamilyDevice(deviceId: String) {
+        viewModelScope.launch {
+            runCatching { api.deleteFamilyDevice(deviceId) }
+                .onSuccess {
+                    _state.update { it.copy(errorToast = "设备记录已删除") }
                     loadMemberAdminData()
                 }
                 .onFailure { e -> _state.update { it.copy(errorToast = e.message) } }

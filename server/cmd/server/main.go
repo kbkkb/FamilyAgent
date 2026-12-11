@@ -246,6 +246,9 @@ func runExport(args []string) {
 		"certs/ca.crt": filepath.Join(filepath.Dir(cfg.DataDir), "certs", "ca.crt"),
 		"certs/ca.key": filepath.Join(filepath.Dir(cfg.DataDir), "certs", "ca.key"),
 	}
+	for k, v := range backup.CollectGeneratedImages(cfg.DataDir) {
+		extra[k] = v
+	}
 	if *includeEnv && *envFile != "" {
 		extra["config/.env"] = *envFile
 	}

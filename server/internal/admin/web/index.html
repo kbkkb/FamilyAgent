@@ -470,23 +470,30 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">邀请新成员</h3>
-              <div class="card-sub">手机端输入 8 位字母数字即可绑定，无需横杠</div>
+              <h3 class="card-title">邀请新成员 / 换机重登码</h3>
+              <div class="card-sub">选择「绑定已有成员」可让换机或重装手机直接恢复原对话、画像与公交收藏，不再产生重复账号</div>
+            </div>
+            <div class="row-nowrap" style="gap:6px">
+              <input id="publicAppUrl" class="sm" style="width:264px" placeholder="手机访问地址，如 https://ai.example.com" />
+              <button class="sm" onclick="savePublicAppUrl()">保存地址</button>
             </div>
           </div>
           <div class="row">
-            <input id="invName" style="max-width:200px" placeholder="称呼提示，如 爸 / 妈" />
-            <select id="invRole" style="max-width:130px">
+            <select id="invTarget" style="width:228px;max-width:100%" onchange="onInvTargetChanged()">
+              <option value="">新建家庭成员</option>
+            </select>
+            <input id="invName" style="max-width:170px" placeholder="称呼提示，如 爸 / 妈" />
+            <select id="invRole" style="max-width:120px">
               <option value="member">普通成员</option>
               <option value="admin">管理员</option>
             </select>
             <label class="row-nowrap muted" style="gap:6px">有效<input id="invTtl" type="number" min="1" value="10" style="width:76px" aria-label="有效期分钟" />分钟</label>
-            <button class="pri" onclick="createInvite()">生成邀请码</button>
+            <button id="createInvBtn" class="pri" onclick="createInvite()">生成邀请码</button>
           </div>
           <div id="newInviteBox"></div>
           <div class="table-wrap section-gap">
             <table class="data">
-              <thead><tr><th>邀请码</th><th>称呼提示</th><th>角色</th><th>状态</th><th>过期时间</th><th class="col-r">操作</th></tr></thead>
+              <thead><tr><th>邀请码</th><th>用途 / 称呼</th><th>角色</th><th>状态</th><th>过期时间</th><th class="col-r">操作</th></tr></thead>
               <tbody id="inviteBody"></tbody>
             </table>
           </div>
@@ -496,7 +503,7 @@
           <div class="card-head">
             <div>
               <h3 class="card-title">家庭成员</h3>
-              <div class="card-sub">设为「管理员」或勾选「可拉人」后，可直接在手机 App 内邀请家人</div>
+              <div class="card-sub">支持一键签发换机重登码、合并旧成员记录，或彻底删除重复账号（禁用可保留对话归档）</div>
             </div>
           </div>
           <div class="table-wrap">
@@ -511,7 +518,7 @@
           <div class="card-head">
             <div>
               <h3 class="card-title">已绑定设备</h3>
-              <div class="card-sub">手机丢失时可立即吊销刷新令牌</div>
+              <div class="card-sub">手机丢失可立即吊销令牌，不再使用的旧设备可直接删除清理</div>
             </div>
           </div>
           <div class="table-wrap">
@@ -919,6 +926,36 @@
     <div class="row" style="justify-content:flex-end">
       <button onclick="closeProxyDialog()">取消</button>
       <button class="pri" onclick="saveProxyDialog()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- Merge Member Data Dialog -->
+<div id="mergeDialogMask" class="dialog-mask hidden" onclick="if(event.target===this)closeMergeDialog()">
+  <div class="dialog stack" role="dialog" aria-modal="true" aria-label="合并成员数据">
+    <div class="between">
+      <h3 style="margin:0;font-size:16px">合并成员记录</h3>
+      <button class="icon-btn" onclick="closeMergeDialog()" aria-label="关闭">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <input type="hidden" id="mergeSourceId" />
+    <div id="mergeSourceHint" class="muted"></div>
+    <div class="field">
+      <label for="mergeTargetSelect">迁移到目标成员</label>
+      <select id="mergeTargetSelect"></select>
+      <span class="field-hint">将原成员名下的全部对话、消息、用量、公交收藏与习惯画像原子迁移到目标成员。</span>
+    </div>
+    <div id="mergeDeleteWrap" class="setting-row" style="padding:8px 0">
+      <div>
+        <div class="setting-title" style="font-size:13px">合并后删除原成员账号</div>
+        <div class="setting-desc">原成员剩余的旧设备绑定也将一并清理</div>
+      </div>
+      <label class="switch sm"><input type="checkbox" id="mergeDeleteSource" checked /><span class="switch-track"></span></label>
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button onclick="closeMergeDialog()">取消</button>
+      <button class="pri" onclick="confirmMergeUser()">确认合并</button>
     </div>
   </div>
 </div>

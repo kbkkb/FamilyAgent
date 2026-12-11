@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS invite_codes (
 	family_id TEXT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
 	display_name_hint TEXT NOT NULL DEFAULT '',
 	role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('admin', 'member')),
+	target_user_id TEXT NOT NULL DEFAULT '',
 	created_by TEXT NOT NULL,
 	expires_at DATETIME NOT NULL,
 	used_by TEXT,
@@ -213,6 +214,7 @@ var providerMigrations = []string{
 	`ALTER TABLE providers ADD COLUMN model_prices_json TEXT NOT NULL DEFAULT '{}'`,
 	`ALTER TABLE providers ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'`,
 	`CREATE INDEX IF NOT EXISTS idx_providers_kind_prio ON providers(kind, enabled DESC, priority ASC)`,
+	`ALTER TABLE invite_codes ADD COLUMN target_user_id TEXT NOT NULL DEFAULT ''`,
 }
 
 func Open(dataDir string) (*Store, error) {

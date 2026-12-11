@@ -123,9 +123,12 @@ func (s *Server) Router() http.Handler {
 			r.Get("/users", s.handleListUsers)
 			r.Post("/users/{id}/toggle", s.handleToggleUser)
 			r.Patch("/users/{id}/permissions", s.handleUpdateUserPermissions)
+			r.Delete("/users/{id}", s.handleDeleteUser)
+			r.Post("/users/{id}/merge", s.handleMergeUser)
 
 			r.Get("/devices", s.handleListDevices)
 			r.Post("/devices/{id}/revoke", s.handleRevokeDevice)
+			r.Delete("/devices/{id}", s.handleDeleteDevice)
 
 			r.Get("/invites", s.handleListInvites)
 			r.Post("/invites", s.handleCreateInvite)
@@ -1049,6 +1052,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"tts_voice":                     s.store.GetSettingString(ctx, "tts_voice", "alloy"),
 		"profile_auto_summary_enabled":  s.store.GetSettingBool(ctx, "profile_auto_summary_enabled", true),
 		"profile_summary_interval_msgs": s.store.GetSettingInt(ctx, "profile_summary_interval_msgs", 6),
+		"public_app_url":                s.store.GetSettingString(ctx, "public_app_url", ""),
 	})
 }
 
@@ -1093,6 +1097,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"tts_voice":                     true,
 		"profile_auto_summary_enabled":  true,
 		"profile_summary_interval_msgs": true,
+		"public_app_url":                true,
 	}
 
 	secretKeys := map[string]bool{
@@ -1163,9 +1168,15 @@ func (s *Server) handleRestoreConversation(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleHardDeleteConversation(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
 	id := chi.URLParam(r, "id")
+	candidateImgs, _ := s.store.ListGeneratedImageIDsByConversation(r.Context(), id, p.FamilyID)
 	if err := s.store.AdminHardDeleteConversation(r.Context(), id, p.FamilyID); err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if len(candidateImgs) > 0 {
+		if orphans, err := s.store.FilterUnreferencedGeneratedImageIDs(r.Context(), p.FamilyID, candidateImgs); err == nil && len(orphans) > 0 {
+			gemini.DeleteGeneratedImages(s.cfg.DataDir, p.FamilyID, orphans)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
@@ -1185,6 +1196,7 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 		"items":                         items,
 		"profile_auto_summary_enabled":  s.store.GetSettingBool(ctx, "profile_auto_summary_enabled", true),
 		"profile_summary_interval_msgs": s.store.GetSettingInt(ctx, "profile_summary_interval_msgs", 6),
+		"public_app_url":                s.store.GetSettingString(ctx, "public_app_url", ""),
 	})
 }
 
@@ -1468,6 +1480,101 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
 }
 
+func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	if err := s.store.DeleteDeviceInFamily(r.Context(), p.FamilyID, id); err != nil {
+		writeErr(w, http.StatusNotFound, "设备不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	if id == p.UserID {
+		writeErr(w, http.StatusBadRequest, "不能删除当前登录管理员自己")
+		return
+	}
+	target, err := s.store.GetUserByID(r.Context(), id)
+	if err != nil || target.FamilyID != p.FamilyID {
+		writeErr(w, http.StatusNotFound, "未找到该成员")
+		return
+	}
+	if target.IsPrimaryAdmin {
+		writeErr(w, http.StatusForbidden, "初始主管理员账号受保护，不能删除")
+		return
+	}
+	if target.Role == "admin" && !target.Disabled {
+		if cnt, err := s.store.CountActiveAdmins(r.Context(), p.FamilyID); err == nil && cnt <= 1 {
+			writeErr(w, http.StatusBadRequest, "至少需要保留一位可用管理员")
+			return
+		}
+	}
+	candidateImgs, _ := s.store.ListGeneratedImageIDsByUser(r.Context(), p.FamilyID, id)
+	if err := s.store.DeleteUserInFamily(r.Context(), p.FamilyID, id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(candidateImgs) > 0 {
+		if orphans, err := s.store.FilterUnreferencedGeneratedImageIDs(r.Context(), p.FamilyID, candidateImgs); err == nil && len(orphans) > 0 {
+			gemini.DeleteGeneratedImages(s.cfg.DataDir, p.FamilyID, orphans)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleMergeUser(w http.ResponseWriter, r *http.Request) {
+	p := auth.PrincipalFromContext(r.Context())
+	sourceID := strings.TrimSpace(chi.URLParam(r, "id"))
+	var req struct {
+		TargetUserID string `json:"target_user_id"`
+		DeleteSource bool   `json:"delete_source"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	targetID := strings.TrimSpace(req.TargetUserID)
+	if sourceID == "" || targetID == "" || sourceID == targetID {
+		writeErr(w, http.StatusBadRequest, "请选择不同的目标成员")
+		return
+	}
+	src, err := s.store.GetUserByID(r.Context(), sourceID)
+	if err != nil || src.FamilyID != p.FamilyID {
+		writeErr(w, http.StatusNotFound, "源成员不存在")
+		return
+	}
+	dst, err := s.store.GetUserByID(r.Context(), targetID)
+	if err != nil || dst.FamilyID != p.FamilyID {
+		writeErr(w, http.StatusNotFound, "目标成员不存在")
+		return
+	}
+	if req.DeleteSource {
+		if sourceID == p.UserID {
+			writeErr(w, http.StatusBadRequest, "不能在合并后删除当前登录管理员自己")
+			return
+		}
+		if src.IsPrimaryAdmin {
+			writeErr(w, http.StatusForbidden, "初始主管理员账号受保护，不能删除（可仅迁移数据）")
+			return
+		}
+		if src.Role == "admin" && !src.Disabled {
+			if cnt, err := s.store.CountActiveAdmins(r.Context(), p.FamilyID); err == nil && cnt <= 1 {
+				writeErr(w, http.StatusBadRequest, "至少需要保留一位可用管理员")
+				return
+			}
+		}
+	}
+	res, err := s.store.MergeUserData(r.Context(), p.FamilyID, sourceID, targetID, req.DeleteSource)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleListInvites(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
 	items, err := s.store.ListInviteCodes(r.Context(), p.FamilyID)
@@ -1486,15 +1593,16 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DisplayNameHint string `json:"display_name_hint"`
 		Role            string `json:"role"`
+		TargetUserID    string `json:"target_user_id"`
 		TTLMinutes      int    `json:"ttl_minutes"`
 	}
 	_ = decodeJSON(r, &req)
 	if req.TTLMinutes <= 0 || req.TTLMinutes > 1440 {
 		req.TTLMinutes = 10
 	}
-	inv, err := s.store.CreateInviteCode(r.Context(), p.FamilyID, req.DisplayNameHint, req.Role, p.UserID, time.Duration(req.TTLMinutes)*time.Minute)
+	inv, err := s.store.CreateInviteCodeForUser(r.Context(), p.FamilyID, req.DisplayNameHint, req.Role, p.UserID, req.TargetUserID, time.Duration(req.TTLMinutes)*time.Minute)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, inv)
@@ -1599,6 +1707,9 @@ func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
 	extra := map[string]string{
 		"certs/ca.crt": filepath.Join(filepath.Dir(s.cfg.DataDir), "certs", "ca.crt"),
 		"certs/ca.key": filepath.Join(filepath.Dir(s.cfg.DataDir), "certs", "ca.key"),
+	}
+	for k, v := range backup.CollectGeneratedImages(s.cfg.DataDir) {
+		extra[k] = v
 	}
 	if req.IncludeEnv && s.envPath != "" {
 		extra["config/.env"] = s.envPath

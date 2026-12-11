@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -28,6 +30,40 @@ type Manifest struct {
 	Version    string    `json:"version"`
 	ExportedAt time.Time `json:"exported_at"`
 	Files      []string  `json:"files"`
+}
+
+// CollectGeneratedImages scans <dataDir>/generated/ and maps archive names
+// ("data/generated/<familyID>/<file>") to disk paths for inclusion in ExportBundle.
+func CollectGeneratedImages(dataDir string) map[string]string {
+	out := map[string]string{}
+	if strings.TrimSpace(dataDir) == "" {
+		return out
+	}
+	genRoot := filepath.Join(dataDir, "generated")
+	info, err := os.Stat(genRoot)
+	if err != nil || !info.IsDir() {
+		return out
+	}
+	_ = filepath.WalkDir(genRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".tmp") {
+			return nil
+		}
+		rel, err := filepath.Rel(genRoot, path)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		archiveName := "data/generated/" + filepath.ToSlash(rel)
+		out[archiveName] = path
+		return nil
+	})
+	return out
 }
 
 // ExportBundle creates an online consistent SQLite hot backup (VACUUM INTO) plus optional extra files
@@ -80,11 +116,17 @@ func ExportBundle(ctx context.Context, store *db.Store, passphrase string, extra
 		return nil, "", err
 	}
 
-	for archiveName, diskPath := range extraFiles {
+	extraKeys := make([]string, 0, len(extraFiles))
+	for archiveName := range extraFiles {
+		extraKeys = append(extraKeys, archiveName)
+	}
+	sort.Strings(extraKeys)
+	for _, archiveName := range extraKeys {
+		diskPath := extraFiles[archiveName]
 		if diskPath == "" {
 			continue
 		}
-		if _, err := os.Stat(diskPath); err == nil {
+		if info, err := os.Stat(diskPath); err == nil && !info.IsDir() {
 			if err := addFile(archiveName, diskPath); err != nil {
 				return nil, "", err
 			}

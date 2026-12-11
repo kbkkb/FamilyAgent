@@ -1,5 +1,8 @@
 package com.familyagent.app.ui
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,10 +22,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -32,6 +37,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,16 +64,32 @@ import com.familyagent.app.ui.theme.liquidTextFieldColors
 fun PairingScreen(
     isBusy: Boolean,
     errorText: String?,
+    prefillServerUrl: String = "",
+    prefillInviteCode: String = "",
+    prefillDisplayName: String = "",
+    prefillSeq: Long = 0L,
     onConnect: (serverUrl: String, inviteCode: String, displayName: String, p12Base64: String, p12Pass: String) -> Unit
 ) {
     val context = LocalContext.current
-    var serverUrl by remember { mutableStateOf("http://127.0.0.1:8080") }
-    var inviteCode by remember { mutableStateOf("") }
-    var displayName by remember { mutableStateOf("") }
+    var serverUrl by remember { mutableStateOf(prefillServerUrl.ifBlank { "http://127.0.0.1:8080" }) }
+    var inviteCode by remember { mutableStateOf(prefillInviteCode) }
+    var displayName by remember { mutableStateOf(prefillDisplayName) }
+    var pasteFeedback by remember { mutableStateOf<String?>(null) }
     var showMtls by remember { mutableStateOf(false) }
     var p12Base64 by remember { mutableStateOf("") }
     var p12FileName by remember { mutableStateOf("") }
     var p12Password by remember { mutableStateOf("") }
+
+    LaunchedEffect(prefillSeq, prefillServerUrl) {
+        if (prefillSeq > 0L) {
+            if (prefillServerUrl.isNotBlank()) serverUrl = prefillServerUrl
+            if (prefillInviteCode.isNotBlank()) inviteCode = prefillInviteCode
+            if (prefillDisplayName.isNotBlank()) displayName = prefillDisplayName
+            pasteFeedback = "已通过配对链接自动填入，确认后点下方绑定即可"
+        } else if (prefillServerUrl.isNotBlank() && (serverUrl.isBlank() || serverUrl == "http://127.0.0.1:8080")) {
+            serverUrl = prefillServerUrl
+        }
+    }
 
     val p12Picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -139,6 +161,52 @@ fun PairingScreen(
             ) {
                 val fieldShape = RoundedCornerShape(16.dp)
                 val colors = liquidTextFieldColors()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "复制邀请文案后可一键识别",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LiquidTokens.InkSecondary
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            if (clipText.isBlank()) {
+                                pasteFeedback = "剪贴板为空，请先复制邀请或重登文案"
+                            } else {
+                                val (parsedUrl, parsedCode, parsedName) = parsePairClipboardText(clipText)
+                                if (parsedUrl != null) serverUrl = parsedUrl
+                                if (parsedCode != null) inviteCode = parsedCode
+                                if (parsedName != null && displayName.isBlank()) displayName = parsedName
+                                pasteFeedback = when {
+                                    parsedUrl != null && parsedCode != null -> "已自动识别服务器地址与 8 位邀请码"
+                                    parsedCode != null -> "已识别邀请码 $parsedCode（请确认服务器地址）"
+                                    parsedUrl != null -> "已识别服务器地址（未找到 8 位邀请码）"
+                                    else -> "未在剪贴板中识别到服务器地址或 8 位邀请码"
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("粘贴识别", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (!pasteFeedback.isNullOrBlank()) {
+                    Text(
+                        text = pasteFeedback!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LiquidTokens.SapphireText,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                }
 
                 OutlinedTextField(
                     value = serverUrl,
@@ -240,4 +308,38 @@ fun PairingScreen(
             }
         }
     }
+}
+
+private fun parsePairClipboardText(raw: String): Triple<String?, String?, String?> {
+    val text = raw.trim()
+    // 1. Prefer structured familyagent://pair?... deep link anywhere inside the copied text
+    val deepMatch = Regex("""familyagent://pair\?[^\s]+""", RegexOption.IGNORE_CASE).find(text)
+    if (deepMatch != null) {
+        val uri = runCatching { Uri.parse(deepMatch.value.trimEnd(')', ']', '。', '，', ',', '.')) }.getOrNull()
+        if (uri != null) {
+            val s = uri.getQueryParameter("server")?.trim()?.takeIf { it.isNotBlank() }
+            val c = uri.getQueryParameter("code")?.filter { it.isLetterOrDigit() }?.uppercase()?.take(8)?.takeIf { it.length == 8 }
+            val n = uri.getQueryParameter("name")?.trim()?.takeIf { it.isNotBlank() }
+            if (s != null || c != null) return Triple(s, c, n)
+        }
+    }
+
+    // 2. Fallback: extract http(s):// server URL and 8-char invite code (XXXX-XXXX or XXXXXXXX)
+    val urlMatch = Regex("""https?://[^\s\u4e00-\u9fff"'<>（）()，。]+""", RegexOption.IGNORE_CASE).find(text)
+    val parsedUrl = urlMatch?.value?.trimEnd('/', '.', ',', ';', '。', '，')
+    val withoutUrls = Regex("""(https?|familyagent)://\S+""", RegexOption.IGNORE_CASE).replace(text, " ")
+
+    val hyphenMatch = Regex("""\b([A-HJ-NP-Z2-9]{4})-([A-HJ-NP-Z2-9]{4})\b""", RegexOption.IGNORE_CASE).find(withoutUrls)
+    val parsedCode = when {
+        hyphenMatch != null -> (hyphenMatch.groupValues[1] + hyphenMatch.groupValues[2]).uppercase()
+        else -> {
+            val labeled = Regex("""(?:邀请码|重登码|绑定码|code)[：:\s]*([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})""", RegexOption.IGNORE_CASE).find(withoutUrls)
+            if (labeled != null) {
+                labeled.groupValues[1].filter { it.isLetterOrDigit() }.uppercase().take(8)
+            } else {
+                Regex("""\b([A-Za-z0-9]{8})\b""").find(withoutUrls)?.groupValues?.get(1)?.uppercase()
+            }
+        }
+    }
+    return Triple(parsedUrl, parsedCode?.takeIf { it.length == 8 }, null)
 }

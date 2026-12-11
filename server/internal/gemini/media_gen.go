@@ -126,6 +126,28 @@ func ResolveGeneratedImagePath(dataDir, familyID, id string) (string, string, er
 	return full, mimeType, nil
 }
 
+// DeleteGeneratedImages safely removes specific generated image files belonging to familyID.
+// Both familyID and every image ID are strictly validated to prevent path traversal.
+func DeleteGeneratedImages(dataDir, familyID string, ids []string) int {
+	if strings.TrimSpace(dataDir) == "" || !safeFamilyIDRe.MatchString(familyID) || len(ids) == 0 {
+		return 0
+	}
+	removed := 0
+	seen := make(map[string]struct{}, len(ids))
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if _, dup := seen[id]; dup || !safeGenImgIDRe.MatchString(id) {
+			continue
+		}
+		seen[id] = struct{}{}
+		full := filepath.Join(dataDir, "generated", familyID, id)
+		if err := os.Remove(full); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
 // --- Unified TTS Synthesis ---
 
 type TTSRequest struct {

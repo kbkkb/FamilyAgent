@@ -51,6 +51,7 @@ type ReleaseInfo struct {
 	ReleaseURL           string            `json:"release_url"`
 	ReleaseNotes         string            `json:"release_notes"`
 	ServerHasUpdate      bool              `json:"server_has_update"`
+	ServerAheadOfRemote  bool              `json:"server_ahead_of_remote,omitempty"`
 	ServerAsset          *AssetInfo        `json:"server_asset,omitempty"`
 	AppAsset             *AssetInfo        `json:"app_asset,omitempty"`
 	Checksums            map[string]string `json:"checksums,omitempty"`
@@ -320,6 +321,7 @@ func (m *Manager) CheckLatest(ctx context.Context, force bool) (*ReleaseInfo, er
 		ReleaseURL:           gh.HTMLURL,
 		ReleaseNotes:         gh.Body,
 		ServerHasUpdate:      version.CompareSemver(gh.TagName, version.Version) > 0,
+		ServerAheadOfRemote:  version.CompareSemver(gh.TagName, version.Version) < 0,
 		Checksums:            map[string]string{},
 		HasRollbackBackup:    m.HasRollbackBackup(),
 		CheckedAt:            time.Now().UTC(),
@@ -421,6 +423,7 @@ func (m *Manager) checkLatestViaWebRedirect(ctx context.Context, repo, mirror st
 		ReleaseURL:           fmt.Sprintf("%s/%s/releases/tag/%s", baseWeb, repo, url.PathEscape(tag)),
 		ReleaseNotes:         "（已通过免限流镜像通道检测到新版本）",
 		ServerHasUpdate:      version.CompareSemver(tag, version.Version) > 0,
+		ServerAheadOfRemote:  version.CompareSemver(tag, version.Version) < 0,
 		ServerAsset:          &AssetInfo{Name: srvName, DownloadURL: dlBase + "/" + srvName},
 		AppAsset:             &AssetInfo{Name: appName, DownloadURL: dlBase + "/" + appName},
 		Checksums:            map[string]string{},

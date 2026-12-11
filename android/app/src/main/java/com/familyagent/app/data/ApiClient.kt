@@ -193,6 +193,8 @@ data class InviteCodeItem(
     val code: String,
     val displayNameHint: String,
     val role: String,
+    val targetUserId: String = "",
+    val targetUserName: String = "",
     val expiresAt: String,
     val usedBy: String,
     val createdAt: String
@@ -260,6 +262,8 @@ sealed class StreamEvent {
     data class Done(val conversationId: String, val model: String) : StreamEvent()
     data class Error(val message: String) : StreamEvent()
 }
+
+class AuthInvalidException(val statusCode: Int, message: String) : IOException(message)
 
 class ApiClient(private val store: SessionStore) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -464,6 +468,8 @@ class ApiClient(private val store: SessionStore) {
                 code = it.optString("code"),
                 displayNameHint = it.optString("display_name_hint"),
                 role = it.optString("role", "member"),
+                targetUserId = it.optString("target_user_id"),
+                targetUserName = it.optString("target_user_name"),
                 expiresAt = it.optString("expires_at"),
                 usedBy = it.optString("used_by"),
                 createdAt = it.optString("created_at")
@@ -471,18 +477,27 @@ class ApiClient(private val store: SessionStore) {
         }
     }
 
-    suspend fun createFamilyInvite(displayNameHint: String, role: String, ttlMinutes: Int): InviteCodeItem =
+    suspend fun createFamilyInvite(
+        displayNameHint: String,
+        role: String,
+        ttlMinutes: Int,
+        targetUserId: String = ""
+    ): InviteCodeItem =
         withContext(Dispatchers.IO) {
-            val body = JSONObject()
+            val bodyObj = JSONObject()
                 .put("display_name_hint", displayNameHint.trim())
                 .put("role", role)
                 .put("ttl_minutes", ttlMinutes)
-                .toString()
-            val it = authedJsonRequest("POST", "/api/v1/family/invites", body)
+            if (targetUserId.isNotBlank()) {
+                bodyObj.put("target_user_id", targetUserId.trim())
+            }
+            val it = authedJsonRequest("POST", "/api/v1/family/invites", bodyObj.toString())
             InviteCodeItem(
                 code = it.optString("code"),
                 displayNameHint = it.optString("display_name_hint"),
                 role = it.optString("role", role),
+                targetUserId = it.optString("target_user_id"),
+                targetUserName = it.optString("target_user_name"),
                 expiresAt = it.optString("expires_at"),
                 usedBy = it.optString("used_by"),
                 createdAt = it.optString("created_at")
@@ -545,6 +560,14 @@ class ApiClient(private val store: SessionStore) {
 
     suspend fun revokeFamilyDevice(deviceId: String) = withContext(Dispatchers.IO) {
         authedJsonRequest("POST", "/api/v1/family/devices/${enc(deviceId)}/revoke", "{}")
+    }
+
+    suspend fun deleteFamilyMember(userId: String) = withContext(Dispatchers.IO) {
+        authedJsonRequest("DELETE", "/api/v1/family/members/${enc(userId)}", null)
+    }
+
+    suspend fun deleteFamilyDevice(deviceId: String) = withContext(Dispatchers.IO) {
+        authedJsonRequest("DELETE", "/api/v1/family/devices/${enc(deviceId)}", null)
     }
 
     suspend fun fetchUpcomingReminders(): List<UpcomingReminderItem> = withContext(Dispatchers.IO) {
@@ -693,14 +716,20 @@ class ApiClient(private val store: SessionStore) {
                 session = store.load()
                 resp = http.newCall(buildRequest(session)).execute()
             } else {
-                onEvent(StreamEvent.Error("登录已过期或设备已被移除，请重新绑定"))
-                return
+                throw AuthInvalidException(401, "设备已被移除或登录已失效，请使用换机重登码或邀请码重新绑定")
             }
         }
         resp.use { r ->
             if (!r.isSuccessful) {
                 val raw = r.body?.string().orEmpty()
-                onEvent(StreamEvent.Error(extractErr(raw, "请求失败 (HTTP ${r.code})")))
+                val errMsg = extractErr(raw, "请求失败 (HTTP ${r.code})")
+                if (r.code == 401) {
+                    throw AuthInvalidException(401, "设备已被移除或登录已失效，请重新绑定")
+                }
+                if (r.code == 403 && errMsg.contains("account disabled", ignoreCase = true)) {
+                    throw AuthInvalidException(403, "该成员账号已被管理员禁用，请联系家庭管理员恢复后再登录")
+                }
+                onEvent(StreamEvent.Error(errMsg))
                 return
             }
             val source = r.body?.source() ?: return
@@ -796,13 +825,20 @@ class ApiClient(private val store: SessionStore) {
                 session = store.load()
                 resp = http.newCall(buildReq(session)).execute()
             } else {
-                throw IOException("会话已失效，请重新绑定")
+                throw AuthInvalidException(401, "设备已被移除或登录已失效，请使用换机重登码或邀请码重新绑定")
             }
         }
         resp.use { r ->
             val raw = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
-                throw IOException(extractErr(raw, "HTTP ${r.code}"))
+                val errMsg = extractErr(raw, "HTTP ${r.code}")
+                if (r.code == 401) {
+                    throw AuthInvalidException(401, "设备已被移除或登录已失效，请重新绑定")
+                }
+                if (r.code == 403 && errMsg.contains("account disabled", ignoreCase = true)) {
+                    throw AuthInvalidException(403, "该成员账号已被管理员禁用，请联系家庭管理员恢复后再登录")
+                }
+                throw IOException(errMsg)
             }
             return if (raw.isBlank()) JSONObject() else JSONObject(raw)
         }

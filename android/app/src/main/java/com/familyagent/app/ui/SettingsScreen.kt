@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -34,6 +35,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -70,6 +72,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val state by vm.state.collectAsState()
     var nickname by remember(state.session.displayName) { mutableStateOf(state.session.displayName) }
+    var showLogoutConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { vm.refreshAll() }
 
@@ -384,7 +387,7 @@ fun SettingsScreen(
                         ) { Text("清理本地临时媒体缓存") }
 
                         Button(
-                            onClick = { vm.logout() },
+                            onClick = { showLogoutConfirm = true },
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.CoralEnd, contentColor = Color.White),
                             modifier = Modifier.fillMaxWidth()
@@ -393,6 +396,34 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(14.dp))
             }
+        }
+
+        if (showLogoutConfirm) {
+            AlertDialog(
+                onDismissRequest = { showLogoutConfirm = false },
+                containerColor = Color(0xF5F7FAFE),
+                shape = RoundedCornerShape(26.dp),
+                title = { Text("确认解绑并退出？", fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "退出后当前设备将与家庭服务器断开连接，重新登录需使用换机重登码或新邀请码。\n\n" +
+                            "上次服务器地址、长辈关怀模式与语音偏好会自动保留，云端历史对话记录不会丢失。"
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showLogoutConfirm = false
+                            vm.logout()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.CoralEnd, contentColor = Color.White)
+                    ) { Text("确认解绑") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showLogoutConfirm = false }) { Text("取消") }
+                }
+            )
         }
     }
 }
